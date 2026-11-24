@@ -11,6 +11,7 @@ import {
   type Rpc,
   type Signer,
   type SignerSignature,
+  type TransactionProof,
 } from "./core/index.ts";
 import { hash, type constants } from "starknet";
 import { AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata } from "./account.ts";
@@ -34,6 +35,8 @@ export type PreparedSessionInvoke = {
   session: Session;
   /** No estimate is made when the caller supplies explicit bounds. */
   fee: { estimated?: bigint; max: bigint };
+  /** The proof the transaction carries, for a call that applies a private action to its pool. Its facts are part of the hash. */
+  proof?: TransactionProof;
   hash: bigint;
 };
 
@@ -73,9 +76,9 @@ function assertSessionSigner(session: Session, signer: Signer): void {
  */
 export async function prepareSessionInvoke(
   rpc: Pick<Rpc, "nonce" | "estimateFee">,
-  args: { chainId: bigint; sender: bigint; session: Session; signer: Signer; calls: Call[]; bounds?: ResourceBounds },
+  args: { chainId: bigint; sender: bigint; session: Session; signer: Signer; calls: Call[]; bounds?: ResourceBounds; proof?: TransactionProof },
 ): Promise<PreparedSessionInvoke> {
-  const { chainId, sender, session, signer, calls } = args;
+  const { chainId, sender, session, signer, calls, proof } = args;
   assertSessionSigner(session, signer);
   const proofs = sessionProofs(session, calls);
   const placeholder = sessionSignature({
@@ -89,14 +92,20 @@ export async function prepareSessionInvoke(
     fee = { max: maxFee(bounds) };
   } else {
     const estimate = (resources: ResourceBounds) => rpc.estimateFee(
-      invokeTransaction({ sender, calls, nonce, bounds: resources }, QUERY_VERSION, placeholder),
+      invokeTransaction({ sender, calls, nonce, bounds: resources, proof }, QUERY_VERSION, placeholder),
     );
     const initial = boundsFromEstimate(await estimate(ZERO_BOUNDS), 15n);
     // Zero bounds charge zero to the session in validation, omitting the first nonzero fee-counter
-    // storage write. Estimate again with real bounds so its data gas is included in the 15% margin.
-    ({ bounds, fee } = boundsFromEstimate(await estimate(initial.bounds), 15n));
+    // storage write. Estimate again with a price, so that its data gas is included in the 15% margin.
+    // The price is 1 fri a unit, not the real one: a node may estimate with a far larger amount of gas
+    // than the bounds name (pathfinder 0.24 ran this with over a billion units of L2 gas on Sepolia,
+    // 2026-11-20), and the account charges amount times price to the session's fee budget. At the real
+    // price that was tens of STRK, which a budget refuses (session/fee-limit) before anything is sent.
+    const priced = (bound: ResourceBounds["l1Gas"]) => ({ maxAmount: bound.maxAmount, maxPricePerUnit: 1n });
+    const { l1Gas, l2Gas, l1DataGas } = initial.bounds;
+    ({ bounds, fee } = boundsFromEstimate(await estimate({ l1Gas: priced(l1Gas), l2Gas: priced(l2Gas), l1DataGas: priced(l1DataGas) }), 15n));
   }
-  const tx = { chainId, sender, calls, nonce, bounds };
+  const tx = { chainId, sender, calls, nonce, bounds, ...(proof && { proof }) };
   return { kind: "session-invoke", ...tx, session, fee, hash: invokeTransactionHash(tx) };
 }
 

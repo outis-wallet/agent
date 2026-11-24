@@ -11,6 +11,7 @@ const session: Session = {
   feeLimit: { amount: 1000000n, period: 0n },
   metadata: "transaction test",
   sessionKey: key.guid,
+  pool: 0n,
 };
 const args = {
   chainId: 0x534e5f5345504f4c4941n, sender: 0x123n, session, signer: key.signer, calls: [transferCall(STRK, 0x456n, 1n)],
@@ -44,15 +45,32 @@ describe("session invokes", () => {
     expect(estimation).toHaveBeenCalledTimes(2);
     const [first] = estimation.mock.calls[0]!;
     expect(first).toMatchObject({ type: "INVOKE", version: "0x100000000000000000000000000000003", nonce: "0x7", sender_address: "0x123" });
-    // The serialized session is followed directly by the placeholder [0, pubkey, 1, 1].
-    expect((first.signature as string[]).slice(1 + serializeSession(session).length, -2).map(BigInt)).toEqual([
+    // The two tags and the serialized session are followed directly by the placeholder [0, pubkey, 1, 1].
+    expect((first.signature as string[]).slice(2 + serializeSession(session).length, -2).map(BigInt)).toEqual([
       0n, key.signer.pubkey, 1n, 1n,
     ]);
+    // The second estimate names the first's amounts at 1 fri a unit: enough for validation to charge the
+    // session something, and so write its fee counter, whatever amount of gas the node estimates with.
     expect(estimation.mock.calls[1]![0].resource_bounds).toEqual({
-      l1_gas: { max_amount: "0x73", max_price_per_unit: "0xc" },
-      l2_gas: { max_amount: "0x3", max_price_per_unit: "0x4" },
-      l1_data_gas: { max_amount: "0x17", max_price_per_unit: "0x9" },
+      l1_gas: { max_amount: "0x73", max_price_per_unit: "0x1" },
+      l2_gas: { max_amount: "0x3", max_price_per_unit: "0x1" },
+      l1_data_gas: { max_amount: "0x17", max_price_per_unit: "0x1" },
     });
+  });
+
+  it("carries a proof in both estimates, in the hash and in what is submitted", async () => {
+    const { rpc, estimation } = fixture();
+    const proof = { data: "cHJvb2Y=", facts: [1n, 2n, 3n] };
+    const prepared = await prepareSessionInvoke(rpc, { ...args, proof });
+    for (const [estimated] of estimation.mock.calls) expect(estimated).toMatchObject({ proof: "cHJvb2Y=", proof_facts: ["0x1", "0x2", "0x3"] });
+    // The facts are part of what is signed: without them, or with others, the hash is another
+    const plain = await prepareSessionInvoke(rpc, args);
+    expect(prepared.hash).not.toBe(plain.hash);
+    expect(prepared.hash).toBe(invokeTransactionHash(prepared));
+    expect((await prepareSessionInvoke(rpc, { ...args, proof: { ...proof, facts: [1n, 2n, 4n] } })).hash).not.toBe(prepared.hash);
+    const submit = vi.spyOn(rpc, "addInvokeTransaction").mockResolvedValue(prepared.hash);
+    await submitSessionInvoke(rpc, prepared, key);
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ proof: "cHJvb2Y=", proof_facts: ["0x1", "0x2", "0x3"] }));
   });
 
   it("uses explicit bounds without estimation and submits the normal V3 fields", async () => {

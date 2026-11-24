@@ -18,13 +18,37 @@ import { ec, hash, merkle, shortString, type TypedData } from "starknet";
 // Every SNIP-12 hash here is the outis-typed-data crate's (crates/typed-data, which the keychain
 // hashes with too), so that what an agent signs and what the keychain reviews can't be hashed two ways.
 
-/** First felt of a session's transaction signature. */
-export const SESSION_MAGIC = BigInt(shortString.encodeShortString("session-token"));
-/** First felt of a session's message signature. */
-export const SESSION_MESSAGE_MAGIC = BigInt(shortString.encodeShortString("session-message"));
+/** First felt of every session signature. The account's own signature paths refuse anything that starts with it. */
+export const SESSION_MAGIC = BigInt(shortString.encodeShortString("session"));
+/**
+ * Second felt of a session signature: what it is for. The account reads the kind where it expects one
+ * and refuses another's, so a signature made for one use never passes for another.
+ */
+export const SESSION_KIND = {
+  /** A transaction of the account, or an outside execution. */
+  transaction: BigInt(shortString.encodeShortString("transaction")),
+  /** A SNIP-12 message of a kind the session lists, for `is_valid_signature`. */
+  message: BigInt(shortString.encodeShortString("message")),
+  /** A private action of the account in the session's pool, for the `is_valid_signature` call that pool makes. */
+  pool: BigInt(shortString.encodeShortString("pool")),
+} as const;
+
+/**
+ * The type hash of the STRK20 pool's `CallSet` message (starkware-libs/starknet-privacy,
+ * packages/privacy/src/snip12.cairo). The pool takes an account's signature of that message as
+ * authority for the account's private actions, and the message's domain names no pool. A session that
+ * listed it could act in every pool whatever its `pool` field says, so no session may list it.
+ */
+export const POOL_CALL_SET_TYPE_HASH = BigInt(
+  hash.getSelectorFromName(
+    '"CallSet"("Calls":"Call*","AdditionalData":"felt*")"Call"("To":"ContractAddress","Selector":"selector","Calldata":"felt*")',
+  ),
+);
 
 const MAX_U64 = (1n << 64n) - 1n;
 const MAX_U128 = (1n << 128n) - 1n;
+/** A contract address is below 2^251. */
+const MAX_ADDRESS = (1n << 251n) - 1n;
 
 const DOMAIN_TYPE = [
   { name: "name", type: "shortstring" },
@@ -56,6 +80,7 @@ export const SESSION_TYPES = {
     { name: "Fee Limit", type: "Fee Limit" },
     { name: "Metadata", type: "string" },
     { name: "Session Key", type: "felt" },
+    { name: "Pool", type: "ContractAddress" },
   ],
 };
 
@@ -101,6 +126,13 @@ export type Session = {
   metadata: string;
   /** GUID of the session key's signer. */
   sessionKey: bigint;
+  /**
+   * The STRK20 privacy pool the session may authorize the account's private actions in, 0 for none.
+   * Any action there, with no limit inside the pool. What can enter the pool from the account's public
+   * balance is the allowance the owner gave the pool. The spending limits count it only where the
+   * account itself sends the action, as they count anything that leaves in its own transactions.
+   */
+  pool: bigint;
 };
 
 function assertFits(value: bigint, max: bigint, what: string): void {
@@ -113,6 +145,10 @@ function assertValid(session: Session): void {
   if (methods.size !== session.allowedMethods.length) throw new Error("A session lists a method twice");
   const messages = new Set(session.allowedMessages.map(messageLeaf));
   if (messages.size !== session.allowedMessages.length) throw new Error("A session lists a kind of message twice");
+  if (session.allowedMessages.some((message) => message.typeHash === POOL_CALL_SET_TYPE_HASH)) {
+    throw new Error("A session can't list the privacy pool's CallSet message");
+  }
+  assertFits(session.pool, MAX_ADDRESS, "The pool");
   const tokens = new Set(session.spendingLimits.map((limit) => limit.token));
   if (tokens.size !== session.spendingLimits.length) throw new Error("A session limits a token twice");
   for (const limit of session.spendingLimits) {
@@ -144,6 +180,7 @@ export function sessionTypedData(session: Session, chainId: bigint): TypedData {
       "Fee Limit": { Amount: session.feeLimit.amount.toString(), Period: session.feeLimit.period.toString() },
       Metadata: session.metadata,
       "Session Key": toHex(session.sessionKey),
+      Pool: toHex(session.pool),
     },
   };
 }
@@ -240,6 +277,7 @@ export function serializeSession(session: Session): bigint[] {
     session.feeLimit.period,
     metadataHash(session.metadata),
     session.sessionKey,
+    session.pool,
   ];
 }
 
@@ -283,7 +321,8 @@ export function sessionMessageSignature(args: {
   const signed = BigInt(hash.computePoseidonHashOnElements([messageHash, sessionHash(session, chainId, account)]));
   const { signer, r, s } = key.sign(signed);
   return [
-    SESSION_MESSAGE_MAGIC,
+    SESSION_MAGIC,
+    SESSION_KIND.message,
     ...serializeSession(session),
     0n,
     signer.pubkey,
@@ -298,9 +337,36 @@ export function sessionMessageSignature(args: {
   ];
 }
 
-/** What the session key signs for each execution. */
+/**
+ * What the session key signs for a transaction or an outside execution: two inputs, the execution's
+ * hash and the session's. A message is signed the same way over its hash.
+ */
 export function sessionMessageHash(executionHash: bigint, sessionHash: bigint): bigint {
   return BigInt(hash.computePoseidonHashOnElements([executionHash, sessionHash]));
+}
+
+/**
+ * What the session key signs for a private action in its pool: three inputs, 'pool' first, then the
+ * action's hash (the hash of the transaction the pool runs) and the session's. Never the two-input
+ * hash above, so a signature made for a transaction or a message is not one for the pool.
+ */
+export function sessionPoolHash(actionHash: bigint, sessionHash: bigint): bigint {
+  return BigInt(hash.computePoseidonHashOnElements([SESSION_KIND.pool, actionHash, sessionHash]));
+}
+
+/**
+ * A registered session's signature over one private action in its pool: `['session', 'pool',
+ * SessionPoolToken]`, the session and then its key's signature. `actionHash` is the hash of the
+ * transaction the pool runs for the action (a version 3 invoke whose sender is the pool), which is
+ * what the pool asks the account about. The account answers it only to that pool, in that pool's own
+ * transaction, while the session is registered, unrevoked and unexpired.
+ */
+export function sessionPoolSignature(args: { session: Session; chainId: bigint; account: bigint; actionHash: bigint; key: SessionKey }): bigint[] {
+  const { session, chainId, account, actionHash, key } = args;
+  if (session.pool === 0n) throw new Error("The session names no pool");
+  if (key.guid !== session.sessionKey) throw new Error("The session key doesn't match the session");
+  const { signer, r, s } = key.sign(sessionPoolHash(actionHash, sessionHash(session, chainId, account)));
+  return [SESSION_MAGIC, SESSION_KIND.pool, ...serializeSession(session), 0n, signer.pubkey, r, s];
 }
 
 export type SessionToken = {
@@ -310,11 +376,12 @@ export type SessionToken = {
   proofs: bigint[][];
 };
 
-/** The signature of a session invoke or outside execution: the magic value, then the `SessionToken`. */
+/** The signature of a session invoke or outside execution: `['session', 'transaction']`, then the `SessionToken`. */
 export function sessionSignature(token: SessionToken): bigint[] {
   const { signer, r, s } = token.sessionSignature;
   return [
     SESSION_MAGIC,
+    SESSION_KIND.transaction,
     ...serializeSession(token.session),
     // SignerSignature::Starknet((signer, signature)): a single signature, without a count
     0n,
@@ -352,6 +419,14 @@ export class SessionKey {
   sign(hash: bigint): SignerSignature {
     const { r, s } = ec.starkCurve.sign(hash.toString(16), this.#privateKey);
     return { signer: this.signer, r, s };
+  }
+
+  /**
+   * The secret this key shares with another Stark-curve key (the x coordinate of their product), given
+   * that key's compressed public point. What a viewing key code is opened with (pool.ts).
+   */
+  sharedSecret(publicPoint: Uint8Array): Uint8Array {
+    return ec.starkCurve.getSharedSecret(this.#privateKey, publicPoint).slice(1);
   }
 
   exportPrivateKey(): string {

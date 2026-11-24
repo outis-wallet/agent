@@ -9,6 +9,13 @@ export type ErrorCode =
   | "method_not_allowed"
   | "over_budget"
   | "out_of_gas"
+  | "no_pool"
+  | "pool_not_set_up"
+  | "over_allowance"
+  | "no_prover"
+  | "not_screened"
+  | "signed_not_sent"
+  | "ambiguous_account"
   | "rpc"
   | "reverted"
   | "unknown";

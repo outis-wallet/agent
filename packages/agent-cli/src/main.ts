@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import { loadTypedDataFromFile } from "@outis-wallet/typed-data/node";
 import { call, execute, send, transaction } from "./commands/act.ts";
 import { connect, syncCommand } from "./commands/connect.ts";
+import { privateCommand } from "./commands/private.ts";
 import { balance, budget, status } from "./commands/read.ts";
 import { sign } from "./commands/sign.ts";
 import { context } from "./context.ts";
@@ -16,7 +17,9 @@ Usage: outis <command> [options]
                          ask the user for a session: prints a link to approve.
                          --ask names actions the keychain knows; --method asks for any other
                          contract method, --message for a kind of message (from an example)
-  sync                   look for sessions the user approved
+  sync [--account <address>]
+                         look for sessions the user approved. --account says which account is
+                         the user's, where sessions for the key turn up on more than one
   status                 network, key, sessions
   balance [token...]     what the account holds
   budget                 what the session may still spend, and pay in fees
@@ -30,10 +33,21 @@ Usage: outis <command> [options]
                          sign a SNIP-12 message the session allows
   tx <hash> [--wait]     a transaction's status
 
+  The account's private side, where its session names a privacy pool:
+  private setup <code>   take the pool code the user's wallet shows for this agent (once)
+  private status         what the account holds privately, and what it may still deposit
+  private deposit <amount> <token>
+                         from the public balance into the private one
+  private send <amount> <token> <recipient>
+                         to another account's private balance
+  private withdraw <amount> <token> [recipient]
+                         out of the pool: to the account itself, or to the address named
+
 Options:
   --json                 one JSON object on stdout: {ok, ...} or {ok: false, error: {code, message, next}}
   --network <name>       sepolia (default) or devnet; or OUTIS_NETWORK
   OUTIS_RPC_URL, OUTIS_KEYCHAIN_URL, OUTIS_AGENT_HOME override the defaults.
+  The prover for private actions comes in the pool code, from the user's wallet, and from nowhere else.
 `;
 
 /** Where the built bundle finds the typed-data module, relative to itself: defined by `pnpm build` (esbuild's --define), undefined from the sources. */
@@ -53,6 +67,7 @@ async function main(argv: string[]): Promise<number> {
       wait: { type: "boolean", default: false },
       timeout: { type: "string", default: "600" },
       "min-life": { type: "string", default: "86400" },
+      account: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -77,10 +92,11 @@ async function main(argv: string[]): Promise<number> {
           messages: values.message,
           wait: values.wait,
           timeoutSeconds: Number(values.timeout),
+          account: values.account,
         });
         break;
       case "sync":
-        await syncCommand(ctx, out);
+        await syncCommand(ctx, out, values.account);
         break;
       case "status":
         await status(ctx, out);
@@ -102,6 +118,9 @@ async function main(argv: string[]): Promise<number> {
         break;
       case "sign":
         await sign(ctx, out, args, Number(values["min-life"]));
+        break;
+      case "private":
+        await privateCommand(ctx, out, args);
         break;
       case "tx":
         await transaction(ctx, out, args, values.wait);

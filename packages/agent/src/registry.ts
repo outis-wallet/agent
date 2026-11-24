@@ -52,12 +52,13 @@ function decodeRegistration(event: RegistrationEvent, metadata: string, sessionK
     const feeLimit = { amount: take(), period: take() };
     take(); // metadata hash
     const sessionKey = take();
+    const pool = take();
     const encodedSession = data.slice(1, offset);
     const allowedMethods = list(2, () => ({ contract: take(), selector: take() }));
     const allowedMessages = list(2, () => ({ domainHash: take(), typeHash: take() }));
     if (offset !== data.length || sessionKey !== sessionKeyGuid) return undefined;
 
-    const session = { expiresAt, allowedMethods, allowedMessages, spendingLimits, feeLimit, metadata, sessionKey };
+    const session = { expiresAt, allowedMethods, allowedMessages, spendingLimits, feeLimit, metadata, sessionKey, pool };
     const encoded = serializeSession(session);
     if (encoded.length !== encodedSession.length || encoded.some((value, i) => value !== encodedSession[i])) return undefined;
     const account = BigInt(event.from_address);
@@ -108,8 +109,8 @@ export async function findRegisteredSessions(
 }
 
 /**
- * A session as its registration event's data has it (`SessionRegistered`: session hash, session,
- * allowed methods, allowed messages), as the indexer serves it for an agent's account: everything but
+ * A session as its registration event's data has it (`SessionRegistered`: session hash, session with
+ * its pool, allowed methods, allowed messages), as the indexer serves it for an agent's account: everything but
  * the metadata's text, of which the event carries only the hash. So the session's hash can't be
  * computed again from it: the lists are checked against the session's roots instead, and the data
  * must be whole, with nothing after it. Nothing for data that isn't one.
@@ -121,6 +122,8 @@ export type DecodedRegistration = {
   feeLimit: FeeLimit;
   metadataHash: bigint;
   sessionKey: bigint;
+  /** The pool the session may sign private actions in, 0 for none. */
+  pool: bigint;
   allowedMethods: AllowedMethod[];
   allowedMessages: AllowedMessage[];
 };
@@ -152,11 +155,12 @@ export function decodeRegistrationData(data: bigint[]): DecodedRegistration | un
     const feeLimit = { amount: take(), period: take() };
     const metadataHash = take();
     const sessionKey = take();
+    const pool = take();
     const allowedMethods = list(2, () => ({ contract: take(), selector: take() }));
     const allowedMessages = list(2, () => ({ domainHash: take(), typeHash: take() }));
     if (offset !== data.length) return undefined;
     if (allowedMethodsRoot(allowedMethods) !== methodsRoot || allowedMessagesRoot(allowedMessages) !== messagesRoot) return undefined;
-    return { hash, expiresAt, spendingLimits, feeLimit, metadataHash, sessionKey, allowedMethods, allowedMessages };
+    return { hash, expiresAt, spendingLimits, feeLimit, metadataHash, sessionKey, pool, allowedMethods, allowedMessages };
   } catch {
     return undefined;
   }

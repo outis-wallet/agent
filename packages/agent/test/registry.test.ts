@@ -12,6 +12,7 @@ const session: Session = {
   feeLimit: { amount: 1000n, period: 86400n },
   metadata: '{"agent":"registry test"}',
   sessionKey: 0xabcn,
+  pool: 0x9001n,
 };
 const args = { chainId, metadata: session.metadata, sessionKeyGuid: session.sessionKey };
 const identity = sessionHash(session, chainId, account);
@@ -67,8 +68,9 @@ describe("registration discovery", () => {
     ["session hash", 0],
     ["methods root", 2],
     ["messages root", 3],
-    ["metadata hash", encodedLength - 1],
-    ["session key", encodedLength],
+    ["metadata hash", encodedLength - 2],
+    ["session key", encodedLength - 1],
+    ["pool", encodedLength],
     ["method address", encodedLength + 2],
     ["message type", encodedLength + 6],
   ] as const)("rejects a tampered %s", async (_, index) => {
@@ -111,8 +113,9 @@ describe("a registration's data, as the indexer serves it", () => {
       expiresAt: session.expiresAt,
       spendingLimits: session.spendingLimits,
       feeLimit: session.feeLimit,
-      metadataHash: serializeSession(session)[encodedLength - 2],
+      metadataHash: serializeSession(session)[encodedLength - 3],
       sessionKey: session.sessionKey,
+      pool: session.pool,
       allowedMethods: session.allowedMethods,
       allowedMessages: session.allowedMessages,
     });

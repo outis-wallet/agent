@@ -3,6 +3,9 @@ import { ec, hash, shortString, typedData, type TypedData } from "starknet";
 import { describe, expect, it } from "vitest";
 import {
   MessageNotAllowedError,
+  POOL_CALL_SET_TYPE_HASH,
+  SESSION_KIND,
+  SESSION_MAGIC,
   SessionKey,
   allowedMessagesRoot,
   allowedMethodsRoot,
@@ -10,11 +13,16 @@ import {
   registerSessionCall,
   serializeSession,
   sessionHash,
+  sessionMessageHash,
   sessionMessageSignature,
+  sessionPoolHash,
+  sessionPoolSignature,
+  sessionSignature,
   type Session,
 } from "../src/index.ts";
 
-// The fixture in agent-account/scripts/session-fixture.mjs, also checked by the Cairo tests.
+// The fixture in outis-wallet/contracts' scripts/session-fixture.mjs, which its Cairo tests check the
+// class against (tests/test_offchain_hashing.cairo).
 const CHAIN_ID = BigInt(shortString.encodeShortString("SN_SEPOLIA"));
 const ACCOUNT = 0x1724987234973219347210837402n;
 const STRK = 0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938dn;
@@ -23,6 +31,12 @@ const MESSAGE_LEAF = 0x58ec4473f55cb382d8a589c2c95d9348efcb59c1f67673d49b81a0d74
 const GAME_DOMAIN = 0x3d8923680917209cbe8fec7b6fe524259e1fdb0162d1b377490d34580c6d92bn;
 const GAME_TYPE = 0xd88a9d4412b386c3c7cbac82410db786655dee114866b6dc5db898c6fabbe7n;
 const METADATA_HASH = 0x2c0d8a7273b9dd3b667bae46e8e24b44684be35c3fca44e69eb1477958efef3n;
+// The STRK20 pool on Sepolia
+const POOL = 0x0254a6b2997ef52e9f830ce1f543f6b29768295e8d17e2267d672c552cfe0d91n;
+// From the same fixture: the session's hash, and what its key signs for the action or transaction 0x1234
+const SESSION_HASH = 0x15372bd8d12d9beb4fc2c87404a52ca453df7ffb982318b0388dc534ee2954en;
+const POOL_SIGNED_HASH = 0x3ac642d8f4913e29f0de010fee9bebcf310b899d30ec4bf72850d2073fe02fen;
+const TRANSACTION_SIGNED_HASH = 0x4768221b715d329d40d0f8e528f13db6dc084f386d83d95599dd3158329877cn;
 
 const game: TypedData = {
   types: {
@@ -57,6 +71,7 @@ const session: Session = {
   feeLimit: { amount: 2000000000000000000n, period: 86400n },
   metadata: '{"agent":"Claude Code"}',
   sessionKey: 0xabcn,
+  pool: POOL,
 };
 
 // Cairo Session's field order, including u256 low/high limbs and a single u128 fee amount.
@@ -70,16 +85,26 @@ const serialized = [
   2000000000000000000n, 86400n,
   METADATA_HASH,
   0xabcn,
+  POOL,
 ];
 
 describe("session fixture", () => {
   it("matches the methods root, message leaf and session hash checked in Cairo", () => {
     expect(allowedMethodsRoot(session.allowedMethods)).toBe(METHODS_ROOT);
     expect(messageLeaf(session.allowedMessages[0]!)).toBe(MESSAGE_LEAF);
-    expect(sessionHash(session, CHAIN_ID, ACCOUNT)).toBe(
-      // OutisAccount 0.6.0's session domain: outis-wallet/contracts, tests/test_offchain_hashing.cairo, session_hash_matches_starknet_js.
-      0x1769006341e3001be7f2963d7ee9c6ac986bf41053f975a7d23e7b6f86bf991n,
-    );
+    // outis-wallet/contracts, tests/test_offchain_hashing.cairo, session_hash_matches_starknet_js
+    expect(sessionHash(session, CHAIN_ID, ACCOUNT)).toBe(SESSION_HASH);
+  });
+
+  it("gives a session another hash for another pool, and for none", () => {
+    const hashes = [POOL, POOL + 1n, 0n].map((pool) => sessionHash({ ...session, pool }, CHAIN_ID, ACCOUNT));
+    expect(new Set(hashes).size).toBe(3);
+  });
+
+  it("signs the hashes the contract verifies for the pool and for a transaction", () => {
+    // session_signed_hashes_match_starknet_js in the same Cairo test file
+    expect(sessionPoolHash(0x1234n, SESSION_HASH)).toBe(POOL_SIGNED_HASH);
+    expect(sessionMessageHash(0x1234n, SESSION_HASH)).toBe(TRANSACTION_SIGNED_HASH);
   });
 
   it("serializes the complete session in Cairo field order", () => {
@@ -103,9 +128,79 @@ describe("session fixture", () => {
 
   it("encodes empty allowlists and spending limits as zero counts and roots", () => {
     const empty = { ...session, allowedMethods: [], allowedMessages: [], spendingLimits: [] };
-    const encoded = [1900000000n, 0n, 0n, 0n, 2000000000000000000n, 86400n, METADATA_HASH, 0xabcn];
+    const encoded = [1900000000n, 0n, 0n, 0n, 2000000000000000000n, 86400n, METADATA_HASH, 0xabcn, POOL];
     expect(serializeSession(empty)).toEqual(encoded);
     expect(registerSessionCall(ACCOUNT, empty).calldata).toEqual([...encoded, 0n, 0n]);
+  });
+
+  it("refuses a session that lists the privacy pool's CallSet message, under any domain", () => {
+    // The type hash from the pool's types, by starknet.js: not from the string this package hashes
+    const types = {
+      StarknetDomain: game.types.StarknetDomain!,
+      CallSet: [{ name: "Calls", type: "Call*" }, { name: "AdditionalData", type: "felt*" }],
+      Call: [{ name: "To", type: "ContractAddress" }, { name: "Selector", type: "selector" }, { name: "Calldata", type: "felt*" }],
+    };
+    expect(POOL_CALL_SET_TYPE_HASH).toBe(BigInt(typedData.getTypeHash(types, "CallSet", "1" as never)));
+    for (const domainHash of [GAME_DOMAIN, 0x1n]) {
+      const listed = { ...session, allowedMessages: [...session.allowedMessages, { domainHash, typeHash: POOL_CALL_SET_TYPE_HASH }] };
+      expect(() => serializeSession(listed)).toThrow("CallSet");
+      expect(() => sessionHash(listed, CHAIN_ID, ACCOUNT)).toThrow("CallSet");
+      expect(() => registerSessionCall(ACCOUNT, listed)).toThrow("CallSet");
+    }
+  });
+
+  it("refuses a pool that is no address", () => {
+    expect(() => serializeSession({ ...session, pool: 1n << 251n })).toThrow("The pool is out of range");
+    expect(() => serializeSession({ ...session, pool: -1n })).toThrow("The pool is out of range");
+  });
+});
+
+describe("session pool signatures", () => {
+  const privateKey = "0x12345";
+  const key = SessionKey.fromPrivateKey(privateKey);
+  const registered = { ...session, sessionKey: key.guid };
+  const args = { session: registered, chainId: CHAIN_ID, account: ACCOUNT, actionHash: 0x1234n, key };
+  const identity = sessionHash(registered, CHAIN_ID, ACCOUNT);
+  const verifies = (signature: bigint[], signed: bigint) => {
+    const [r, s] = signature.slice(-2);
+    return ec.starkCurve.verify(new ec.starkCurve.Signature(r!, s!), signed.toString(16), ec.starkCurve.getPublicKey(privateKey));
+  };
+
+  it("is ['session', 'pool'], the session, then the key's signature over the three-input hash", () => {
+    const signature = sessionPoolSignature(args);
+    expect(signature.slice(0, 2)).toEqual([BigInt(shortString.encodeShortString("session")), BigInt(shortString.encodeShortString("pool"))]);
+    expect(signature.slice(2, 19)).toEqual(serializeSession(registered));
+    expect(signature.slice(19, 21)).toEqual([0n, key.signer.pubkey]);
+    expect(signature).toHaveLength(23);
+    expect(verifies(signature, sessionPoolHash(0x1234n, identity))).toBe(true);
+    // Not what the key signs for a transaction or a message of the same hash, nor for another action or session
+    expect(verifies(signature, sessionMessageHash(0x1234n, identity))).toBe(false);
+    expect(verifies(signature, sessionPoolHash(0x1235n, identity))).toBe(false);
+    expect(verifies(signature, sessionPoolHash(0x1234n, identity + 1n))).toBe(false);
+  });
+
+  it("refuses a session that names no pool, and a key that isn't the session's", () => {
+    expect(() => sessionPoolSignature({ ...args, session: { ...registered, pool: 0n } })).toThrow("The session names no pool");
+    expect(() => sessionPoolSignature({ ...args, key: SessionKey.fromPrivateKey("0x54321") })).toThrow("The session key doesn't match the session");
+  });
+
+  it("never signs for one kind what it signs for another, over any hash", () => {
+    // One session and one hash under all three kinds: the tags differ pairwise, and the key's signature
+    // for the pool is over another felt than its signature for a transaction or a message of that hash.
+    for (let round = 0; round < 200; round++) {
+      const actionHash = BigInt(hash.computePoseidonHashOnElements([BigInt(round), 0x706f6f6cn]));
+      const pool = sessionPoolSignature({ ...args, actionHash });
+      const transaction = sessionSignature({ session: registered, sessionSignature: key.sign(sessionMessageHash(actionHash, identity)), proofs: [] });
+      expect(pool[0]).toBe(SESSION_MAGIC);
+      expect(transaction[0]).toBe(SESSION_MAGIC);
+      expect([pool[1], transaction[1]]).toEqual([SESSION_KIND.pool, SESSION_KIND.transaction]);
+      expect(sessionPoolHash(actionHash, identity)).not.toBe(sessionMessageHash(actionHash, identity));
+      expect(verifies(pool, sessionMessageHash(actionHash, identity))).toBe(false);
+      expect(verifies(transaction.slice(0, -1), sessionPoolHash(actionHash, identity))).toBe(false);
+      // A transaction's token under the pool's tag is one felt longer than a pool token (its proofs' count)
+      expect(transaction.length).toBe(pool.length + 1);
+    }
+    expect(new Set(Object.values(SESSION_KIND)).size).toBe(3);
   });
 });
 
@@ -118,17 +213,17 @@ describe("session message signatures", () => {
 
   it("encodes the message token and signs the hash the contract verifies", () => {
     const signature = sessionMessageSignature(args);
-    expect(signature[0]).toBe(BigInt(shortString.encodeShortString("session-message")));
-    expect(signature.slice(1, 17)).toEqual([...serialized.slice(0, -1), key.guid]);
-    const [variant, pubkey, r, s] = signature.slice(17, 21);
+    expect(signature.slice(0, 2)).toEqual([BigInt(shortString.encodeShortString("session")), BigInt(shortString.encodeShortString("message"))]);
+    expect(signature.slice(2, 19)).toEqual([...serialized.slice(0, -2), key.guid, POOL]);
+    const [variant, pubkey, r, s] = signature.slice(19, 23);
     expect(variant).toBe(0n);
     expect(pubkey).toBe(key.signer.pubkey);
-    expect(signature.slice(21)).toEqual([GAME_DOMAIN, GAME_TYPE, 3n, 0x676fn, 0x1234n, 0x5678n, 0n]);
+    expect(signature.slice(23)).toEqual([GAME_DOMAIN, GAME_TYPE, 3n, 0x676fn, 0x1234n, 0x5678n, 0n]);
 
     // Rebuild the hashes from the token, as Cairo does, and verify the actual ECDSA signature.
-    const structHash = hash.computePoseidonHashOnElements([signature[22]!, ...signature.slice(24, 27)]);
+    const structHash = hash.computePoseidonHashOnElements([signature[24]!, ...signature.slice(26, 29)]);
     const messageHash = hash.computePoseidonHashOnElements([
-      shortString.encodeShortString("StarkNet Message"), signature[21]!, ACCOUNT, structHash,
+      shortString.encodeShortString("StarkNet Message"), signature[23]!, ACCOUNT, structHash,
     ]);
     expect(messageHash).toBe(typedData.getMessageHash(game, toHex(ACCOUNT)));
     const identity = sessionHash(registered, CHAIN_ID, ACCOUNT);
@@ -145,10 +240,10 @@ describe("session message signatures", () => {
     const multiple = { ...registered, allowedMessages: [...registered.allowedMessages, other] };
     const signature = sessionMessageSignature({ ...args, session: multiple });
     const sibling = messageLeaf(other);
-    expect(signature.slice(27)).toEqual([1n, sibling]);
+    expect(signature.slice(29)).toEqual([1n, sibling]);
     const [left, right] = MESSAGE_LEAF < sibling ? [MESSAGE_LEAF, sibling] : [sibling, MESSAGE_LEAF];
-    expect(BigInt(hash.computePoseidonHash(left, right))).toBe(signature[3]);
-    expect(signature[3]).toBe(allowedMessagesRoot(multiple.allowedMessages));
+    expect(BigInt(hash.computePoseidonHash(left, right))).toBe(signature[4]);
+    expect(signature[4]).toBe(allowedMessagesRoot(multiple.allowedMessages));
   });
 
   it.each([

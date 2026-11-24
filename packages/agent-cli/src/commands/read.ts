@@ -30,6 +30,8 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
     session: toHex(s.hash),
     expiresAt: Number(s.session.expiresAt),
     expired: s.session.expiresAt < now,
+    // The privacy pool the session may sign the account's private actions in, if it names one
+    pool: s.session.pool === 0n ? null : toHex(s.session.pool),
   }));
   out.result(
     {
@@ -43,7 +45,7 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
       `network  ${name} (${ctx.network.rpcUrl})`,
       `key      ${key ? fingerprint(key.guid) : "none yet: run `outis connect`"}`,
       ...(request && listed.length === 0 ? ["waiting  for the user to approve: `outis connect --wait`"] : []),
-      ...listed.map((s) => `session  ${s.session} on ${s.account}, ${s.expired ? "expired" : `expires ${new Date(s.expiresAt * 1000).toISOString()}`}`),
+      ...listed.map((s) => `session  ${s.session} on ${s.account}, ${s.expired ? "expired" : `expires ${new Date(s.expiresAt * 1000).toISOString()}`}${s.pool ? `, signs in the pool ${s.pool}` : ""}`),
     ],
   );
 }

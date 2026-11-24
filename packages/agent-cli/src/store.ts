@@ -8,6 +8,9 @@ import { home } from "./config.ts";
 //   key.json       the session key (mode 0600: whoever reads it can act within the session)
 //   request.json   what the CLI asked the keychain for, while it waits
 //   sessions.json  the sessions registered for the key, as found on-chain
+//   pool.json      the account's viewing key in its session's privacy pool and the prover it may be
+//                  sent to, once the user handed them over (mode 0600: whoever reads it can read the
+//                  account's private history there)
 // The limits are on-chain, so a stolen file costs at most what its sessions allow.
 
 export type StoredSession = {
@@ -38,7 +41,10 @@ async function readJson<T>(path: string): Promise<T | undefined> {
 }
 
 async function writePrivate(path: string, value: unknown): Promise<void> {
-  await mkdir(join(path, ".."), { recursive: true, mode: 0o700 });
+  const folder = join(path, "..");
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  // A folder made earlier, by another version or by hand, is closed to others too.
+  await chmod(folder, 0o700);
   await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   await chmod(path, 0o600);
 }
@@ -66,6 +72,7 @@ function sessionToJson(session: Session) {
     feeLimit: { amount: toHex(session.feeLimit.amount), period: toHex(session.feeLimit.period) },
     metadata: session.metadata,
     sessionKey: toHex(session.sessionKey),
+    pool: toHex(session.pool),
   };
 }
 
@@ -78,13 +85,17 @@ function sessionFromJson(json: ReturnType<typeof sessionToJson>): Session {
     feeLimit: { amount: BigInt(json.feeLimit.amount), period: BigInt(json.feeLimit.period) },
     metadata: json.metadata,
     sessionKey: BigInt(json.sessionKey),
+    pool: BigInt(json.pool),
   };
 }
 
 type StoredSessionJson = { account: string; hash: string; session: ReturnType<typeof sessionToJson>; block: number };
 
 export async function loadSessions(network: string): Promise<StoredSession[]> {
-  const stored = (await readJson<StoredSessionJson[]>(join(directory(network), "sessions.json"))) ?? [];
+  const all = (await readJson<StoredSessionJson[]>(join(directory(network), "sessions.json"))) ?? [];
+  // A session kept without a pool field was found on an account of the earlier class (before 0.2.0),
+  // which reads another session layout. This version can't sign for it, so it isn't listed.
+  const stored = all.filter((s) => typeof s.session.pool === "string");
   return stored.map((s) => ({ account: BigInt(s.account), hash: BigInt(s.hash), session: sessionFromJson(s.session), block: s.block }));
 }
 
@@ -114,4 +125,27 @@ export async function clearRequest(network: string): Promise<void> {
 /** The newest session that hasn't expired, or undefined. */
 export function currentSession(sessions: StoredSession[], now: bigint): StoredSession | undefined {
   return sessions.filter((s) => s.session.expiresAt >= now).sort((a, b) => b.block - a.block)[0];
+}
+
+type StoredPoolAccess = { account: string; pool: string; viewingKey: string; prover: string; lastFee?: string };
+
+/**
+ * What `outis private setup` kept for the account in a pool: its viewing key, and the prover the key
+ * may be sent to. `lastFee` is the most the last private action sent from here could cost in fees,
+ * which the next one is expected to need too.
+ */
+export type PoolAccess = { viewingKey: bigint; prover: string; lastFee?: bigint };
+
+export async function loadPoolAccess(network: string, account: bigint, pool: bigint): Promise<PoolAccess | undefined> {
+  const stored = (await readJson<StoredPoolAccess[]>(join(directory(network), "pool.json"))) ?? [];
+  const found = stored.find((s) => BigInt(s.account) === account && BigInt(s.pool) === pool);
+  if (!found || typeof found.prover !== "string") return undefined;
+  return { viewingKey: BigInt(found.viewingKey), prover: found.prover, ...(found.lastFee !== undefined && { lastFee: BigInt(found.lastFee) }) };
+}
+
+export async function savePoolAccess(network: string, account: bigint, pool: bigint, access: PoolAccess): Promise<void> {
+  const path = join(directory(network), "pool.json");
+  const stored = (await readJson<StoredPoolAccess[]>(path)) ?? [];
+  const others = stored.filter((s) => !(BigInt(s.account) === account && BigInt(s.pool) === pool));
+  await writePrivate(path, [...others, { account: toHex(account), pool: toHex(pool), viewingKey: toHex(access.viewingKey), prover: access.prover, ...(access.lastFee !== undefined && { lastFee: toHex(access.lastFee) }) }]);
 }

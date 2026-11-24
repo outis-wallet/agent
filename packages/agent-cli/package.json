@@ -1,6 +1,6 @@
 {
   "name": "@outis-wallet/agent-cli",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Outis agent wallet CLI: a bot spends from an account of its own, within limits the user sets in Outis",
   "keywords": [
     "outis",
@@ -25,28 +25,33 @@
     "dist",
     "SKILL.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD-PARTY-LICENSES.md",
+    "licenses"
   ],
   "engines": {
     "node": ">=22"
   },
   "publishConfig": {
     "access": "public",
-    "registry": "https://registry.npmjs.org/"
+    "registry": "https://registry.npmjs.org/",
+    "tag": "next"
   },
   "scripts": {
     "dev": "tsx src/main.ts",
     "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/outis.mjs --banner:js=\"#!/usr/bin/env node\" --define:OUTIS_TYPED_DATA='\"./typed_data_bg.wasm\"' && cp ../typed-data/pkg/typed_data_bg.wasm dist/",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node dist/outis.mjs --help > /dev/null"
+    "test": "vitest run && node dist/outis.mjs --help > /dev/null"
   },
   "devDependencies": {
     "@outis-wallet/agent": "workspace:^",
     "@outis-wallet/typed-data": "workspace:^",
+    "@starkware-libs/starknet-privacy-sdk": "file:../../vendor/starkware-libs-starknet-privacy-sdk-0.14.3-rc.8-cddb3a27.tgz",
     "@types/node": "^22.0.0",
     "esbuild": "0.28.2",
     "starknet": "10.8.0",
     "tsx": "4.23.15",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "vitest": "5.0.2"
   }
 }

@@ -72,7 +72,7 @@ export async function parseMessage(file: string, chainId: bigint, why?: string):
 export async function connect(
   ctx: Context,
   out: Printer,
-  options: { name: string; asks: string[]; methods: string[]; messages: string[]; wait: boolean; timeoutSeconds: number },
+  options: { name: string; asks: string[]; methods: string[]; messages: string[]; wait: boolean; timeoutSeconds: number; account?: string },
 ): Promise<void> {
   const name = ctx.network.name;
   const chainId = await ctx.chainId();
@@ -117,12 +117,12 @@ export async function connect(
   }
   const deadline = Date.now() + options.timeoutSeconds * 1000;
   for (;;) {
-    const found = await sync(ctx);
+    const found = await sync(ctx, options.account);
     if (found.length) {
       const newest = found[found.length - 1]!;
       out.result(
         { link, fingerprint: fingerprint(key.guid), account: toHex(newest.account), session: toHex(newest.hash), expiresAt: Number(newest.session.expiresAt) },
-        [`Approved: session ${toHex(newest.hash)} on ${toHex(newest.account)}`],
+        [`Approved: session ${toHex(newest.hash)} on ${toHex(newest.account)}`, "Ask the user to check that this account is the address their wallet shows for you, before it is used or funded."],
       );
       return;
     }
@@ -137,7 +137,7 @@ export async function connect(
  * Looks for registrations of the pending request's session and keeps them. Returns the ones found
  * this time. The reader checks that each comes from an agent account and hashes to what it claims.
  */
-export async function sync(ctx: Context): Promise<StoredSession[]> {
+export async function sync(ctx: Context, accountArg?: string): Promise<StoredSession[]> {
   const name = ctx.network.name;
   const pending = await loadRequest(name);
   const key = await ensureKey(name);
@@ -150,16 +150,36 @@ export async function sync(ctx: Context): Promise<StoredSession[]> {
   });
   if (found.length === 0) return [];
   const known = await loadSessions(name);
-  const added = found
-    .filter((f) => !known.some((k) => k.hash === f.hash))
+  // An agent has one account. Anyone can register a session for this key on an account of their own,
+  // and a registration found on another account than the one already in use is never taken on its
+  // word: the user says which address their wallet shows.
+  let chosen = found;
+  if (accountArg !== undefined) {
+    if (!/^0x[0-9a-fA-F]{1,64}$/.test(accountArg)) throw new CliError("usage", `"${accountArg}" isn't an address`);
+    chosen = found.filter((f) => f.account === BigInt(accountArg));
+    if (chosen.length === 0) return [];
+  }
+  const accounts = [...new Set([...known.map((k) => k.account), ...chosen.map((f) => f.account)])];
+  if (accounts.length > 1 && accountArg === undefined) {
+    throw new CliError(
+      "ambiguous_account",
+      "Sessions for this key are on more than one account, and only the user's wallet says which is theirs",
+      "Ask the user for the address their wallet shows for this agent, then run `outis sync --account <address>`. Don't use or fund any of them before",
+      { accounts: accounts.map(toHex) },
+    );
+  }
+  const added = chosen
+    .filter((f) => !known.some((k) => k.hash === f.hash && k.account === f.account))
     .map((f) => ({ account: f.account, hash: f.hash, session: f.session, block: f.blockNumber ?? pending.fromBlock }));
-  if (added.length) await saveSessions(name, [...known, ...added]);
+  // With the account named, sessions kept on any other account go: they were never the user's.
+  const kept = accountArg === undefined ? known : known.filter((k) => k.account === BigInt(accountArg));
+  if (added.length || kept.length !== known.length) await saveSessions(name, [...kept, ...added]);
   await clearRequest(name);
   return added;
 }
 
-export async function syncCommand(ctx: Context, out: Printer): Promise<void> {
-  const added = await sync(ctx);
+export async function syncCommand(ctx: Context, out: Printer, account?: string): Promise<void> {
+  const added = await sync(ctx, account);
   out.result(
     { added: added.map((s) => ({ account: toHex(s.account), session: toHex(s.hash), expiresAt: Number(s.session.expiresAt) })) },
     added.length ? added.map((s) => `found session ${toHex(s.hash)} on ${toHex(s.account)}`) : ["nothing new"],

@@ -12,6 +12,7 @@ import {
   type Token,
 } from "@outis-wallet/agent/core";
 import { MethodNotAllowedError, prepareSessionInvoke, sessionProofs, submitSessionInvoke } from "@outis-wallet/agent";
+import type { TransactionProof } from "@outis-wallet/agent/core";
 import { type Context, requireSession } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
 import { loadKey, type StoredSession } from "../store.ts";
@@ -68,16 +69,12 @@ async function feesLeft(ctx: Context, stored: StoredSession, now: bigint) {
 
 const strkAmount = (amount: bigint) => formatAmount(amount, 18, 18);
 
-/** Sends `calls` in the session after the checks above; `outgoing` is what they send out, per token. */
-export async function act(
-  ctx: Context,
-  out: Printer,
-  calls: Call[],
-  outgoing: { token: Token; amount: bigint }[],
-  summary: string,
-): Promise<void> {
-  const stored = await requireSession(ctx);
-  const key = (await loadKey(ctx.network.name))!;
+/**
+ * What can be checked before a transaction of the session is built: the session has an hour left and
+ * a fee budget, it allows the calls, its spending limits cover what they send out, and the account
+ * holds it. Throws the first that fails. A private action runs this before anything is signed.
+ */
+export async function checkBeforeSending(ctx: Context, stored: StoredSession, calls: Call[], outgoing: { token: Token; amount: bigint }[]): Promise<void> {
   const now = await ctx.now();
   if (stored.session.expiresAt < now + HOUR) throw explain("session/expiring");
   if (stored.session.feeLimit.amount === 0n) throw explain("session/no-transactions");
@@ -98,12 +95,42 @@ export async function act(
         resetsAt: left.resetsAt === undefined ? null : Number(left.resetsAt),
       });
     }
+    const held = await balanceOf(ctx.rpc, token, stored.account);
+    if (held < amount) {
+      throw new CliError("out_of_gas", `The account doesn't hold that much ${token.symbol}`, "Ask the user to top the account up", {
+        account: toHex(stored.account), token: toHex(token.address), symbol: token.symbol, balance: formatAmount(held, token.decimals, token.decimals),
+      });
+    }
   }
+  const fees = await feesLeft(ctx, stored, now);
+  if (fees.left === 0n) {
+    throw new CliError("over_budget", "Over the session's fee budget", "Run `outis budget`, or wait for it to reset", { feesLeft: strkAmount(fees.left), resetsAt: fees.resetsAt === undefined ? null : Number(fees.resetsAt) });
+  }
+}
+
+/**
+ * Sends `calls` in the session after the checks above; `outgoing` is what they send out, per token.
+ * `proof` is the proof the transaction carries, for a call that applies a private action to its pool,
+ * and `stored` the session to send in where it isn't the newest one.
+ */
+export async function act(
+  ctx: Context,
+  out: Printer,
+  calls: Call[],
+  outgoing: { token: Token; amount: bigint }[],
+  summary: string,
+  options: { proof?: TransactionProof; stored?: StoredSession } = {},
+): Promise<{ feeMax: bigint }> {
+  const { proof } = options;
+  const stored = options.stored ?? (await requireSession(ctx));
+  const key = (await loadKey(ctx.network.name))!;
+  await checkBeforeSending(ctx, stored, calls, outgoing);
+  const now = await ctx.now();
 
   const chainId = await ctx.chainId();
   let prepared;
   try {
-    prepared = await prepareSessionInvoke(ctx.rpc, { chainId, sender: stored.account, session: stored.session, signer: key.signer, calls });
+    prepared = await prepareSessionInvoke(ctx.rpc, { chainId, sender: stored.account, session: stored.session, signer: key.signer, calls, proof });
   } catch (error) {
     const reason = reasonOf(error);
     if (reason) throw explain(reason);
@@ -148,6 +175,7 @@ export async function act(
     if (reason) throw explain(reason);
     throw error;
   }
+  return { feeMax: prepared.fee.max };
 }
 
 export async function send(ctx: Context, out: Printer, [amountText, tokenArg, to]: string[]): Promise<void> {
