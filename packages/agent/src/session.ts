@@ -317,9 +317,7 @@ export function sessionMessageSignature(args: {
   const [typeHash, ...fields] = structValues(message.types, message.primaryType, message.message, "1") as [bigint, ...bigint[]];
   const proof = messageProof(session, { domainHash, typeHash });
   const messageHash = typedDataHash(account, message);
-  // Cairo uses PoseidonTrait's span hash here, including its padding, even with just two elements.
-  const signed = BigInt(hash.computePoseidonHashOnElements([messageHash, sessionHash(session, chainId, account)]));
-  const { signer, r, s } = key.sign(signed);
+  const { signer, r, s } = key.sign(sessionSignedMessageHash(messageHash, sessionHash(session, chainId, account)));
   return [
     SESSION_MAGIC,
     SESSION_KIND.message,
@@ -339,10 +337,23 @@ export function sessionMessageSignature(args: {
 
 /**
  * What the session key signs for a transaction or an outside execution: two inputs, the execution's
- * hash and the session's. A message is signed the same way over its hash.
+ * hash and the session's. A message and a private action in the pool sign three inputs instead
+ * (`sessionSignedMessageHash`, `sessionPoolHash`).
  */
 export function sessionMessageHash(executionHash: bigint, sessionHash: bigint): bigint {
   return BigInt(hash.computePoseidonHashOnElements([executionHash, sessionHash]));
+}
+
+/**
+ * What the session key signs for a message, for `is_valid_signature`: three inputs, 'message' first,
+ * then the message's SNIP-12 hash and the session's. An outside execution's hash is a SNIP-12
+ * message hash too, so without 'message' a session's signature on an outside execution would also
+ * be its signature on a message, and the other way round. The contract checks this hash since
+ * 2026-11-28 (outis-wallet/contracts, DESIGN.md, *Sessions*). Cairo hashes the three with
+ * PoseidonTrait, padding included, as `computePoseidonHashOnElements` does.
+ */
+export function sessionSignedMessageHash(messageHash: bigint, sessionHash: bigint): bigint {
+  return BigInt(hash.computePoseidonHashOnElements([SESSION_KIND.message, messageHash, sessionHash]));
 }
 
 /**

@@ -18,6 +18,7 @@ import {
   sessionPoolHash,
   sessionPoolSignature,
   sessionSignature,
+  sessionSignedMessageHash,
   type Session,
 } from "../src/index.ts";
 
@@ -37,6 +38,8 @@ const POOL = 0x0254a6b2997ef52e9f830ce1f543f6b29768295e8d17e2267d672c552cfe0d91n
 const SESSION_HASH = 0x15372bd8d12d9beb4fc2c87404a52ca453df7ffb982318b0388dc534ee2954en;
 const POOL_SIGNED_HASH = 0x3ac642d8f4913e29f0de010fee9bebcf310b899d30ec4bf72850d2073fe02fen;
 const TRANSACTION_SIGNED_HASH = 0x4768221b715d329d40d0f8e528f13db6dc084f386d83d95599dd3158329877cn;
+// What its key signs for a message of hash 0x1234, 'message' first (since 2026-11-28)
+const MESSAGE_SIGNED_HASH = 0x26246424484b1cd271aa607179cfce4aee622bb39211f11b7f614be27119833n;
 
 const game: TypedData = {
   types: {
@@ -101,9 +104,10 @@ describe("session fixture", () => {
     expect(new Set(hashes).size).toBe(3);
   });
 
-  it("signs the hashes the contract verifies for the pool and for a transaction", () => {
+  it("signs the hashes the contract verifies for the pool, a message and a transaction", () => {
     // session_signed_hashes_match_starknet_js in the same Cairo test file
     expect(sessionPoolHash(0x1234n, SESSION_HASH)).toBe(POOL_SIGNED_HASH);
+    expect(sessionSignedMessageHash(0x1234n, SESSION_HASH)).toBe(MESSAGE_SIGNED_HASH);
     expect(sessionMessageHash(0x1234n, SESSION_HASH)).toBe(TRANSACTION_SIGNED_HASH);
   });
 
@@ -197,6 +201,12 @@ describe("session pool signatures", () => {
       expect(sessionPoolHash(actionHash, identity)).not.toBe(sessionMessageHash(actionHash, identity));
       expect(verifies(pool, sessionMessageHash(actionHash, identity))).toBe(false);
       expect(verifies(transaction.slice(0, -1), sessionPoolHash(actionHash, identity))).toBe(false);
+      // A message of that hash signs a third value. An outside execution's hash is a message hash
+      // too, so its signature (a transaction's) must never be the message's, nor the pool's.
+      const signedMessage = sessionSignedMessageHash(actionHash, identity);
+      expect(new Set([signedMessage, sessionMessageHash(actionHash, identity), sessionPoolHash(actionHash, identity)]).size).toBe(3);
+      expect(verifies(transaction.slice(0, -1), signedMessage)).toBe(false);
+      expect(verifies(pool, signedMessage)).toBe(false);
       // A transaction's token under the pool's tag is one felt longer than a pool token (its proofs' count)
       expect(transaction.length).toBe(pool.length + 1);
     }
@@ -227,12 +237,15 @@ describe("session message signatures", () => {
     ]);
     expect(messageHash).toBe(typedData.getMessageHash(game, toHex(ACCOUNT)));
     const identity = sessionHash(registered, CHAIN_ID, ACCOUNT);
-    const signed = hash.computePoseidonHashOnElements([messageHash, identity]);
+    const kind = shortString.encodeShortString("message");
+    const signed = hash.computePoseidonHashOnElements([kind, messageHash, identity]);
     const publicKey = ec.starkCurve.getPublicKey(privateKey);
     const starkSignature = new ec.starkCurve.Signature(r!, s!);
     expect(ec.starkCurve.verify(starkSignature, signed, publicKey)).toBe(true);
+    // Not what the key signs for a transaction or an outside execution of the same hash, nor for another session
+    expect(ec.starkCurve.verify(starkSignature, hash.computePoseidonHashOnElements([messageHash, identity]), publicKey)).toBe(false);
     expect(ec.starkCurve.verify(starkSignature, hash.computePoseidonHash(messageHash, identity), publicKey)).toBe(false);
-    expect(ec.starkCurve.verify(starkSignature, hash.computePoseidonHashOnElements([messageHash, identity + 1n]), publicKey)).toBe(false);
+    expect(ec.starkCurve.verify(starkSignature, hash.computePoseidonHashOnElements([kind, messageHash, identity + 1n]), publicKey)).toBe(false);
   });
 
   it("includes a counted Merkle proof when more than one message kind is allowed", () => {
