@@ -41,3 +41,10 @@ outis send 1 STRK 0x… --json  # a transfer within the budget
 Sepolia only for now. Agent accounts are new and unaudited: keep what you put in them small.
 
 Requires Node.js 22 or later.
+
+## Networks
+
+`--network sepolia` (the default for a bot with no account yet) or `--network mainnet`, since 0.3.2. The
+wallet's message to the bot names the network in its commands. A command without the flag uses the one
+network the bot has an account on. `OUTIS_NETWORK` sets it too, and `OUTIS_RPC_URL` gives another node
+of the same network.

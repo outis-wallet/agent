@@ -1,3 +1,5 @@
+import { SN_MAIN, SN_SEPOLIA } from "@outis-wallet/agent/core";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -22,17 +24,39 @@ export type Network = {
    * links to outis.xyz.
    */
   shortenerUrl?: string;
+  /**
+   * The chain the network's node must be on. A node on another chain is refused (context.ts): a bot
+   * pointed at a mainnet node under the name "sepolia" would keep its mainnet key and sessions among
+   * its Sepolia ones. None for a devnet, whose chain is its own.
+   */
+  chainId?: bigint;
 };
 
 const NETWORKS: Record<string, Network> = {
   // Outis's node answers requests that name no origin on Sepolia.
-  sepolia: { name: "sepolia", rpcUrl: "https://rpc.outis.xyz/sepolia/rpc/v0_10", keychainUrl: "https://outis.xyz/agent", shortenerUrl: "https://outis.xyz/api/shorten" },
+  sepolia: { name: "sepolia", rpcUrl: "https://rpc.outis.xyz/sepolia/rpc/v0_10", keychainUrl: "https://outis.xyz/agent", shortenerUrl: "https://outis.xyz/api/shorten", chainId: SN_SEPOLIA },
+  // Starknet mainnet (since 0.3.2; user, 2026-12-08: "we do need mainnet"). A wallet on mainnet tells
+  // its bot to name it (`--network mainnet`), and the bot's key, account and sessions there are kept
+  // apart from its Sepolia ones.
+  mainnet: { name: "mainnet", rpcUrl: "https://rpc.outis.xyz/mainnet/rpc/v0_10", keychainUrl: "https://outis.xyz/agent", shortenerUrl: "https://outis.xyz/api/shorten", chainId: SN_MAIN },
   devnet: { name: "devnet", rpcUrl: "http://127.0.0.1:5050/rpc", keychainUrl: "http://localhost:5173" },
 };
 
 export const DEFAULT_NETWORK = "sepolia";
 
-export function network(name = process.env.OUTIS_NETWORK ?? DEFAULT_NETWORK): Network {
+/**
+ * The network a command is for where none is named: the one the bot has an account on, where that is
+ * exactly one. A bot set up on mainnet then stays on mainnet without `--network` on every command
+ * (user, 2026-12-08). Left to itself the CLI fell back to Sepolia, found nothing there and said the
+ * bot wasn't connected. With an account on more than one network, the bot has to say which.
+ */
+function rememberedNetwork(): string | undefined {
+  const used = Object.keys(NETWORKS).filter((name) => ["account.json", "sessions.json"].some((file) => existsSync(join(home(), name, file))));
+  if (used.length > 1) throw new Error(`You have an account on ${used.join(" and ")}: name the network with --network`);
+  return used[0];
+}
+
+export function network(name = process.env.OUTIS_NETWORK ?? rememberedNetwork() ?? DEFAULT_NETWORK): Network {
   const known = NETWORKS[name];
   if (!known) throw new Error(`Unknown network "${name}": use ${Object.keys(NETWORKS).join(" or ")}`);
   return {

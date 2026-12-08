@@ -18,7 +18,14 @@ export function context(networkName?: string): Context {
   return {
     network: net,
     rpc,
-    chainId: () => (chainId ??= rpc.chainId()),
+    // The node's own word, checked against the network named: the chain is in what the bot asks for and signs.
+    chainId: () =>
+      (chainId ??= rpc.chainId().then((id) => {
+        if (net.chainId !== undefined && id !== net.chainId) {
+          throw new CliError("usage", `The node at ${net.rpcUrl} isn't on ${net.name}`, "Name the node's network with --network (sepolia or mainnet), or give a node of this network in OUTIS_RPC_URL");
+        }
+        return id;
+      })),
     async now() {
       const block = await rpc.request<{ timestamp: number }>("starknet_getBlockWithTxHashes", { block_id: "latest" });
       return BigInt(block.timestamp);

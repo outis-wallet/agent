@@ -16,11 +16,11 @@ Always pass `--json` and read the result: `{"ok": true, ...}`, or
 
 ## First: connect to your account
 
-The user sets your account up in their Outis wallet, and gives you a message with its address and the
-commands to run. Follow it:
+The user sets your account up in their Outis wallet, and gives you a message with its address, its
+network and the commands to run. Follow it, with the network it names (`sepolia` or `mainnet`):
 
 ```bash
-outis connect --name "<your name>" --json
+outis connect --name "<your name>" --json --network <the network in the user's message>
 ```
 
 Show the user the `shortLink` where the output has one, otherwise the `link`, and the `fingerprint`,
@@ -31,8 +31,12 @@ full `link`. If your harness cuts or changes long links, always give the short o
 and approve. Then:
 
 ```bash
-outis connect --wait --account <the address in the user's message> --json
+outis connect --wait --account <the address in the user's message> --json --network <the same network>
 ```
+
+The network matters: a link made for Sepolia is refused by a wallet on mainnet, and the other way
+round. Once this has finished, your account is on that network, and every later command uses it
+without `--network`.
 
 It waits up to 10 minutes for your account to be deployed, and answers with your `account` and no
 session. From then on you can read what it holds (`outis balance`), but you can't act or sign yet.
@@ -205,4 +209,8 @@ outis private withdraw <amount> <token> [recipient] --json   # out of the pool, 
 
 Never ask the user for a private key or recovery phrase: the CLI never needs one.
 
-`--network devnet` (or `OUTIS_NETWORK`) for a local devnet; `OUTIS_RPC_URL` to use another node.
+The user's message names your network in its commands: `--network sepolia` or `--network mainnet`
+(`--network devnet` is a local devnet; `OUTIS_NETWORK` sets it too). Run those commands as written.
+Your key, account and sessions are kept per network. Once you have an account on one network, the
+other commands use that network without the flag. With accounts on two networks, name the network on
+every command. `OUTIS_RPC_URL` uses another node of that same network.
