@@ -19,6 +19,7 @@ import { shortString, type TypedData } from "starknet";
 import type { Context } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
 import { resolveToken } from "./read.ts";
+import { shortLinkFor } from "../shortLink.ts";
 import { agentAccount, clearRequest, ensureKey, loadAccount, loadRequest, loadSessions, saveAccount, saveRequest, saveSessions, type StoredSession } from "../store.ts";
 
 export { fingerprint, type AgentRequest };
@@ -226,12 +227,17 @@ export async function connect(
   // again from this command's flags.
   const request = pending.request ?? requestWith(pending.metadata);
   const link = linkFor(request);
+  // A short link that opens the same link, where the service gives one. The full link is printed too.
+  const short = await shortLinkFor(ctx.network, link);
+  const minutes = short && Math.floor(short.expiresIn / 60);
+  const shown = short ? [short.url, `(a short link, good for ${minutes} minutes. The full link:)`, link] : [link];
+  const shortFields = { shortLink: short?.url ?? null, shortLinkExpiresIn: short?.expiresIn ?? null };
   if (!options.wait) {
     out.result(
-      { link, fingerprint: fingerprint(key.guid), waiting: false },
+      { link, ...shortFields, fingerprint: fingerprint(key.guid), waiting: false },
       [
         "Ask the user to open this link and approve:",
-        link,
+        ...shown,
         `The keychain shows the code ${fingerprint(key.guid)}: it must match.`,
         // A link that asks for nothing registers no session, so only the account's address finishes it.
         asksNothing(request) ? "Then run `outis connect --wait --account <the address their wallet shows for you>`." : "Then run `outis connect --wait` (or `outis sync`).",
@@ -240,7 +246,7 @@ export async function connect(
     return;
   }
   if (!out.json) {
-    process.stderr.write(`Ask the user to open this link and approve:\n${link}\nThe keychain shows the code ${fingerprint(key.guid)}: it must match.\nWaiting…\n`);
+    process.stderr.write(`Ask the user to open this link and approve:\n${shown.join("\n")}\nThe keychain shows the code ${fingerprint(key.guid)}: it must match.\nWaiting…\n`);
   }
   // What the link printed above asks for is what is waited for: an account that is deployed where it
   // asks for nothing, a session otherwise. A request kept before 0.3.0 says nothing of what it asked

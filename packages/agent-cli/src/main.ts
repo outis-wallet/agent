@@ -57,6 +57,7 @@ Options:
   --json                 one JSON object on stdout: {ok, ...} or {ok: false, error: {code, message, next}}
   --network <name>       sepolia (default) or devnet; or OUTIS_NETWORK
   OUTIS_RPC_URL, OUTIS_KEYCHAIN_URL, OUTIS_AGENT_HOME override the defaults.
+  OUTIS_SHORTENER_URL= (empty) asks for no short link.
   The prover for private actions comes in the pool code, from the user's wallet, and from nowhere else.
 `;
 

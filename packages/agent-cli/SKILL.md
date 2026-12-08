@@ -23,7 +23,10 @@ commands to run. Follow it:
 outis connect --name "<your name>" --json
 ```
 
-Show the user the `link` and the `fingerprint`, and nothing else. The link opens in their Outis wallet
+Show the user the `shortLink` where the output has one, otherwise the `link`, and the `fingerprint`,
+and nothing else. The short link opens the same page and is good for thirty minutes
+(`shortLinkExpiresIn`, in seconds): after that, run the command again for a new one, or give the
+full `link`. If your harness cuts or changes long links, always give the short one. The link opens in their Outis wallet
 (the extension where they have it). They check that it shows the same fingerprint, fund your account
 and approve. Then:
 
@@ -79,7 +82,7 @@ and the wallet suggests its own. Ask for the smallest session that does the task
 limits, and a short, small session is easier to approve. The user can change any limit before
 approving, so read what you were given with `outis budget`.
 
-Show the user the `link` and the `fingerprint`. They check that the wallet shows the same fingerprint,
+Show the user the `shortLink` (or the `link` where there is none) and the `fingerprint`. They check that the wallet shows the same fingerprint,
 look at what you may do and the limits you proposed, change any they want, and approve. Then:
 
 ```bash

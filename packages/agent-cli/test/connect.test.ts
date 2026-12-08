@@ -260,6 +260,68 @@ describe("the limits a bot proposes", () => {
   });
 });
 
+// Since 0.3.1 (user, 2026-12-08): a bot's link is long, and some harnesses cut it or filter its
+// characters. Outis's short-link service gives a short one that opens it for thirty minutes. The full
+// link is always printed, and a short link that doesn't lead to it is never shown.
+describe("the short link", () => {
+  const SHORT = `https://outis.xyz/s/${"ab".repeat(16)}`;
+  const withService = (ctx: unknown) => ({ ...(ctx as object), network: { name: "sepolia", rpcUrl: "http://127.0.0.1:9/", keychainUrl: "https://outis.xyz/agent", shortenerUrl: "https://outis.xyz/api/shorten" } }) as never;
+  /** The service: what it answers when asked for a short link, and where that link then leads (the link it was given, unless said). */
+  function service(made: () => Response, leadsTo?: string) {
+    const asked: { url: string; body?: string }[] = [];
+    let given = "";
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      asked.push({ url, body: init?.body as string | undefined });
+      if (init?.method === "POST") {
+        given = (JSON.parse(init.body as string) as { url: string }).url;
+        return made();
+      }
+      return new Response(null, { status: 302, headers: { Location: leadsTo ?? given } });
+    });
+    return asked;
+  }
+  const created = (url: string) => () => Response.json({ url, expiresIn: 1800 }, { status: 201 });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is given beside the full link, with how long it lasts, where the service makes one that leads to it", async () => {
+    const { ctx, out, results } = setUp();
+    const asked = service(created(SHORT));
+    await connect(withService(ctx), out, options({ asks: ["send"] }));
+    const result = results.at(-1)!;
+    expect(result).toMatchObject({ shortLink: SHORT, shortLinkExpiresIn: 1800 });
+    // The service was handed the very link the CLI prints, and the short link was opened once to see where it leads.
+    expect(asked.map((each) => each.url)).toEqual(["https://outis.xyz/api/shorten", SHORT]);
+    expect(JSON.parse(asked[0]!.body!)).toEqual({ url: result.link });
+    expect(readAgentRequest(new URL(String(result.link)).hash)?.asks).toEqual(["send"]);
+  });
+
+  it("is left out, and the full link still given, where the service fails or answers anything but its own link to that link", async () => {
+    const answers: [string, () => Response, string?][] = [
+      ["the service is down", () => { throw new Error("fetch failed"); }],
+      ["it is over its limit", () => Response.json({ error: "rate_limited" }, { status: 429 })],
+      ["its link is on another site", created(`https://outis.xyz.example/s/${"ab".repeat(16)}`)],
+      ["its link isn't a short link", created("https://outis.xyz/agent")],
+      ["its link has more to it", created(`${SHORT}?next=https://example.com`)],
+      ["its link leads to another link", created(SHORT), "https://outis.xyz/agent#agent=other"],
+    ];
+    for (const [why, made, leadsTo] of answers) {
+      const { ctx, out, results } = setUp();
+      service(made, leadsTo);
+      await connect(withService(ctx), out, options({ asks: ["send"] }));
+      expect(results.at(-1), why).toMatchObject({ shortLink: null, shortLinkExpiresIn: null });
+      expect(String(results.at(-1)!.link), why).toContain("#agent=");
+    }
+  });
+
+  it("is not asked for where the network has no service", async () => {
+    const { ctx, out, results } = setUp();
+    const asked = service(created(SHORT));
+    await connect(ctx, out, options({ asks: ["send"] }));
+    expect(asked).toEqual([]);
+    expect(results.at(-1)).toMatchObject({ shortLink: null });
+  });
+});
+
 describe("the account, once known", () => {
   it("stays: another --account is refused, and nothing is changed", async () => {
     const { ctx, out } = setUp();
