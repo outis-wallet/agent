@@ -1,6 +1,6 @@
 {
   "name": "@outis-wallet/agent",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Outis agent accounts: the session a user approves for a bot, the link that asks for it, and the transactions it signs within its limits",
   "keywords": [
     "outis",

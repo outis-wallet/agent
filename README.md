@@ -101,3 +101,9 @@ Report it privately through GitHub (Security → Report a vulnerability) rather 
 ## License
 
 [MIT](LICENSE)
+
+## Versions
+
+`@outis-wallet/agent` and `@outis-wallet/agent-cli` share one version and are published together, from
+one commit. The CLI holds the library it was built with, so one number names both, and a wallet that
+takes the library at a version works with the CLI of that version.
