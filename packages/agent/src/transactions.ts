@@ -76,7 +76,7 @@ function assertSessionSigner(session: Session, signer: Signer): void {
  */
 export async function prepareSessionInvoke(
   rpc: Pick<Rpc, "nonce" | "estimateFee">,
-  args: { chainId: bigint; sender: bigint; session: Session; signer: Signer; calls: Call[]; bounds?: ResourceBounds; proof?: TransactionProof },
+  args: { chainId: bigint; sender: bigint; session: Session; signer: Signer; calls: Call[]; bounds?: ResourceBounds; proof?: TransactionProof; nonce?: bigint },
 ): Promise<PreparedSessionInvoke> {
   const { chainId, sender, session, signer, calls, proof } = args;
   assertSessionSigner(session, signer);
@@ -84,7 +84,9 @@ export async function prepareSessionInvoke(
   const placeholder = sessionSignature({
     session, sessionSignature: { signer, r: 1n, s: 1n }, proofs,
   });
-  const nonce = await rpc.nonce(sender);
+  // `nonce`: the caller's own, where the transaction must take the place of an earlier one that may
+  // still be applied. The two then share a nonce, and the network applies one of them at most.
+  const nonce = args.nonce ?? (await rpc.nonce(sender));
   let bounds: ResourceBounds;
   let fee: PreparedSessionInvoke["fee"];
   if (args.bounds) {

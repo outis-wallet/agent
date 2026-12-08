@@ -1,0 +1,374 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { selector } from "@outis-wallet/agent/core";
+import { AGENT_ACCOUNT_CLASS_HASH, readAgentRequest, type RegisteredSession, type Session } from "@outis-wallet/agent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Connecting a bot to the account the user set up for it (since 0.3.0): a link that asks for nothing,
+// which the wallet answers by funding and deploying the account, with no session. A made-up home, a
+// node that answers from a table, and the registrations the reader finds given by each test. No network.
+
+const registry = vi.hoisted(() => ({ found: [] as unknown[] }));
+vi.mock("@outis-wallet/agent", async (original) => ({
+  ...(await original<typeof import("@outis-wallet/agent")>()),
+  findRegisteredSessions: async () => registry.found,
+}));
+
+const { connect, sync } = await import("../src/commands/connect.ts");
+const { send } = await import("../src/commands/act.ts");
+const { balance, budget, status } = await import("../src/commands/read.ts");
+const store = await import("../src/store.ts");
+const { CliError } = await import("../src/output.ts");
+
+const CHAIN_ID = 0x534e5f5345504f4c4941n;
+const NOW = 1_800_000_000n;
+const ACCOUNT = 0xa11cen;
+const OTHER = 0xb0bn;
+const ONE = 10n ** 18n;
+
+function setUp(node: { balances?: Map<bigint, bigint> } = {}) {
+  const classes = new Map<bigint, bigint>();
+  const balanceReads: bigint[] = [];
+  const rpc = {
+    blockNumber: async () => 1000,
+    classHashAt: async (address: bigint) => classes.get(address),
+    async call(_to: bigint, entry: bigint, calldata: bigint[]) {
+      if (entry === selector("balance_of")) {
+        balanceReads.push(calldata[0]!);
+        return [node.balances?.get(calldata[0]!) ?? 0n, 0n];
+      }
+      return [0n];
+    },
+  };
+  const ctx = {
+    network: { name: "sepolia", rpcUrl: "http://127.0.0.1:9/", keychainUrl: "https://outis.xyz/" },
+    rpc,
+    chainId: async () => CHAIN_ID,
+    now: async () => NOW,
+  };
+  const results: Record<string, unknown>[] = [];
+  const out = { json: true, result: (value: Record<string, unknown>) => void results.push(value), error: () => undefined };
+  return { ctx: ctx as never, out: out as never, results, classes, balanceReads };
+}
+
+const options = (more: Partial<Parameters<typeof connect>[2]> = {}) => ({ name: "Trader", asks: [], methods: [], messages: [], limits: [], wait: false, timeoutSeconds: 600, ...more });
+// A wait that looks once and gives up, where the test expects it not to finish.
+const once = (more: Partial<Parameters<typeof connect>[2]> = {}) => options({ wait: true, timeoutSeconds: -1, ...more });
+
+type Refusal = InstanceType<typeof CliError>;
+const refusalOf = async (run: Promise<void>): Promise<Refusal> => {
+  const refusal = await run.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(refusal).toBeInstanceOf(CliError);
+  return refusal as Refusal;
+};
+
+async function registration(account: bigint, block: number, more: Partial<Session> = {}): Promise<RegisteredSession> {
+  const key = await store.ensureKey("sepolia");
+  const pending = await store.loadRequest("sepolia");
+  const session: Session = {
+    expiresAt: NOW + 7n * 86400n,
+    allowedMethods: [],
+    allowedMessages: [],
+    spendingLimits: [],
+    feeLimit: { amount: ONE, period: 86400n },
+    metadata: pending?.metadata ?? "test",
+    sessionKey: key.guid,
+    pool: 0n,
+    ...more,
+  };
+  return { account, session, hash: BigInt(block) * 0x1000n + account, transactionHash: 1n, blockNumber: block };
+}
+
+let home: string;
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), "outis-cli-connect-"));
+  process.env.OUTIS_AGENT_HOME = home;
+  registry.found = [];
+});
+afterEach(async () => {
+  delete process.env.OUTIS_AGENT_HOME;
+  await rm(home, { recursive: true, force: true });
+});
+
+describe("a link that asks for nothing", () => {
+  it("finishes once the named account is deployed with the agent class, and keeps the account", async () => {
+    const { ctx, out, results, classes } = setUp();
+    await connect(ctx, out, options());
+    // Not deployed yet: it doesn't finish.
+    expect((await refusalOf(connect(ctx, out, once({ account: "0xa11ce" })))).code).toBe("no_session");
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
+    await connect(ctx, out, options({ wait: true, account: "0xa11ce" }));
+    expect(results.at(-1)).toMatchObject({ account: "0xa11ce", session: null });
+    expect(await store.loadAccount("sepolia")).toBe(ACCOUNT);
+    expect(await store.loadRequest("sepolia")).toBeUndefined();
+    expect(await store.loadSessions("sepolia")).toEqual([]);
+  });
+
+  it("doesn't finish on an account of another class", async () => {
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, 0x1234n);
+    await connect(ctx, out, options());
+    expect((await refusalOf(connect(ctx, out, once({ account: "0xa11ce" })))).code).toBe("no_session");
+    expect(await store.loadRequest("sepolia")).toBeDefined();
+  });
+
+  it("keeps the account only once it finishes: a mistyped address the wait gave up on can be put right", async () => {
+    const { ctx, out, results, classes } = setUp();
+    await connect(ctx, out, options());
+    expect((await refusalOf(connect(ctx, out, once({ account: "0xb0b" })))).code).toBe("no_session");
+    expect(await store.loadAccount("sepolia")).toBeUndefined();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
+    await connect(ctx, out, options({ wait: true, account: "0xa11ce" }));
+    expect(results.at(-1)).toMatchObject({ account: "0xa11ce", session: null });
+  });
+
+  it("without --account, waits and says to ask the user for the address", async () => {
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
+    await connect(ctx, out, options());
+    const refusal = await refusalOf(connect(ctx, out, once()));
+    expect(refusal.code).toBe("no_session");
+    expect(refusal.next).toContain("--account");
+  });
+
+  it("takes a session an older wallet registered for it, on the named account", async () => {
+    const { ctx, out, results } = setUp();
+    await connect(ctx, out, options());
+    registry.found = [await registration(ACCOUNT, 1001, { feeLimit: { amount: 0n, period: 0n }, expiresAt: NOW + 30n * 86400n })];
+    await connect(ctx, out, options({ wait: true, account: "0xa11ce" }));
+    expect(results.at(-1)).toMatchObject({ account: "0xa11ce" });
+    expect(results.at(-1)!.session).not.toBeNull();
+    expect((await store.loadSessions("sepolia")).map((s) => s.account)).toEqual([ACCOUNT]);
+  });
+});
+
+describe("a link that asks for something", () => {
+  it("waits for its session even where the account is deployed already, whatever flags --wait is given", async () => {
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
+    await connect(ctx, out, options({ asks: ["send"] }));
+    // --wait repeats none of the first command's flags: what was asked for comes from request.json.
+    expect((await refusalOf(connect(ctx, out, once({ name: "", account: "0xa11ce" })))).code).toBe("no_session");
+    expect(await store.loadRequest("sepolia")).toBeDefined();
+  });
+
+  it("is printed by --wait as it was first made, with its name and what it asks for", async () => {
+    const { ctx, out, results } = setUp();
+    await connect(ctx, out, options({ asks: ["send"], methods: ["0x123:play:to play"] }));
+    const first = results.at(-1)!.link;
+    const refusal = await refusalOf(connect(ctx, out, once({ name: "" })));
+    expect(refusal.details?.link).toBe(first);
+  });
+
+  it("refuses a --wait that asks for something else, and keeps the request already made", async () => {
+    const { ctx, out } = setUp();
+    await connect(ctx, out, options({ asks: ["send"] }));
+    const before = await store.loadRequest("sepolia");
+    expect((await refusalOf(connect(ctx, out, once({ asks: ["swap"] })))).code).toBe("usage");
+    expect(await store.loadRequest("sepolia")).toEqual(before);
+    // The same flags again are the same request: it waits.
+    expect((await refusalOf(connect(ctx, out, once({ asks: ["send"] })))).code).toBe("no_session");
+  });
+
+  // The pentest of 2026-11-30, CLI F3. It used to wait for a session whatever its link asked for,
+  // since the kept request didn't say. The link it prints is built from this command's flags, and a
+  // 0.3 wallet registers no session for one that asks for nothing, so that wait never ended.
+  it("kept before 0.3.0, with only its metadata, waits for what the link it prints asks for", async () => {
+    const { ctx, out, results, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
+    await store.ensureKey("sepolia");
+    await store.saveRequest("sepolia", { metadata: "{}", fromBlock: 900 });
+    // Flags that ask for something: a session is waited for.
+    expect((await refusalOf(connect(ctx, out, once({ account: "0xa11ce", asks: ["send"] })))).code).toBe("no_session");
+    // Flags that ask for nothing: the account being deployed is enough.
+    await connect(ctx, out, once({ account: "0xa11ce" }));
+    expect(results.at(-1)).toMatchObject({ account: "0xa11ce", session: null });
+  });
+});
+
+// The limits a bot proposes for its session (since 0.3.0): carried by the link, as the wallet reads
+// it, for the user to approve as they are or change.
+describe("the limits a bot proposes", () => {
+  const STRK = "0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d";
+  const limitsIn = (link: unknown) => readAgentRequest(new URL(String(link)).hash)?.limits;
+
+  it("are carried by the link: what it may spend per token in all, its fee budget and how long it lasts", async () => {
+    const { ctx, out, results } = setUp();
+    await connect(ctx, out, options({ asks: ["send"], limits: ["10:STRK"], fees: "2", for: "1d" }));
+    expect(limitsIn(results.at(-1)!.link)).toEqual({ spending: [{ token: STRK, amount: (10n * ONE).toString() }], fees: (2n * ONE).toString(), days: 1 });
+  });
+
+  it("take the wallet's own defaults for what isn't named: 2 STRK in fees, 7 days", async () => {
+    const { ctx, out, results } = setUp();
+    await connect(ctx, out, options({ asks: ["send"], limits: ["0.5:STRK"] }));
+    expect(limitsIn(results.at(-1)!.link)).toEqual({ spending: [{ token: STRK, amount: (ONE / 2n).toString() }], fees: (2n * ONE).toString(), days: 7 });
+  });
+
+  it("are none where no limit flag is given, so the wallet suggests its own", async () => {
+    const { ctx, out, results } = setUp();
+    await connect(ctx, out, options({ asks: ["send"] }));
+    expect(limitsIn(results.at(-1)!.link)).toBeUndefined();
+  });
+
+  it("are refused where they can't be written as the wallet reads them, and nothing is asked", async () => {
+    const { ctx, out } = setUp();
+    const refused: [string, Partial<Parameters<typeof connect>[2]>][] = [
+      ["limits for a link that asks for nothing", { limits: ["10:STRK"] }],
+      ["no token", { asks: ["send"], limits: ["10"] }],
+      ["no amount", { asks: ["send"], limits: [":STRK"] }],
+      ["an amount that isn't one", { asks: ["send"], limits: ["ten:STRK"] }],
+      ["a token twice", { asks: ["send"], limits: ["1:STRK", "2:strk"] }],
+      // The wallet's approval budgets STRK, ETH and USDC. It refuses a link with a budget in another token.
+      ["a token the wallet has no budget for", { asks: ["send"], limits: ["1:USDT"] }],
+      ["a length the wallet doesn't offer", { asks: ["send"], limits: ["1:STRK"], for: "1y" }],
+      ["a fee budget that isn't an amount", { asks: ["send"], fees: "-1" }],
+    ];
+    for (const [why, flags] of refused) expect((await refusalOf(connect(ctx, out, options(flags)))).code, why).toBe("usage");
+    expect(await store.loadRequest("sepolia")).toBeUndefined();
+  });
+
+  // Found by the optimizer of the orap of 2026-12-08. The link was read back as the wallet reads it
+  // only after the request had been saved, so flags the wallet refuses replaced the pending request, and
+  // every `--wait` after that failed. `--for` was looked up in a plain object, so `constructor` passed.
+  it("are refused as usage, and leave the pending request as it was, where the wallet would refuse the link", async () => {
+    const { ctx, out } = setUp();
+    await connect(ctx, out, options({ asks: ["send"], limits: ["10:STRK"], for: "1d" }));
+    const pending = await store.loadRequest("sepolia");
+    const refused: [string, Partial<Parameters<typeof connect>[2]>][] = [
+      ["a length named after something every object has", { asks: ["send"], limits: ["1:STRK"], for: "constructor" }],
+      ["another such length", { asks: ["send"], for: "__proto__" }],
+      ["a name the wallet finds too long", { asks: ["send"], name: "n".repeat(201) }],
+      ["a method whose name the wallet refuses", { methods: [`0x123:${"m".repeat(65)}`] }],
+    ];
+    for (const [why, flags] of refused) expect((await refusalOf(connect(ctx, out, options(flags)))).code, why).toBe("usage");
+    expect(await store.loadRequest("sepolia")).toEqual(pending);
+    // The wait for the request first made still works.
+    expect((await refusalOf(connect(ctx, out, once({})))).code).toBe("no_session");
+  });
+
+  it("must be the same for --wait as when it asked, or the wait is refused", async () => {
+    const { ctx, out } = setUp();
+    await connect(ctx, out, options({ asks: ["send"], limits: ["10:STRK"], for: "1d" }));
+    expect((await refusalOf(connect(ctx, out, once({ asks: ["send"], limits: ["20:STRK"], for: "1d" })))).code).toBe("usage");
+    expect((await refusalOf(connect(ctx, out, once({ asks: ["send"], limits: ["10:STRK"], for: "1d" })))).code).toBe("no_session");
+    // With no flags, it waits for the request as it was made.
+    expect((await refusalOf(connect(ctx, out, once({})))).code).toBe("no_session");
+  });
+});
+
+describe("the account, once known", () => {
+  it("stays: another --account is refused, and nothing is changed", async () => {
+    const { ctx, out } = setUp();
+    await store.saveAccount("sepolia", ACCOUNT);
+    await connect(ctx, out, options());
+    const before = await readFile(join(home, "sepolia", "request.json"), "utf8");
+    const refusal = await refusalOf(connect(ctx, out, once({ account: "0xb0b" })));
+    expect(refusal.code).toBe("account_changed");
+    expect(refusal.next).toContain("outis sync --account 0xb0b");
+    expect(await store.loadAccount("sepolia")).toBe(ACCOUNT);
+    expect(await readFile(join(home, "sepolia", "request.json"), "utf8")).toBe(before);
+  });
+
+  it("filters what sync finds: a session for the key on a stranger's account is ignored", async () => {
+    const { ctx, out } = setUp();
+    await store.saveAccount("sepolia", ACCOUNT);
+    await connect(ctx, out, options({ asks: ["send"] }));
+    registry.found = [await registration(OTHER, 1001)];
+    expect(await sync(ctx)).toEqual([]);
+    expect(await store.loadSessions("sepolia")).toEqual([]);
+    registry.found = [await registration(OTHER, 1001), await registration(ACCOUNT, 1002)];
+    expect((await sync(ctx)).map((s) => s.account)).toEqual([ACCOUNT]);
+    expect((await store.loadSessions("sepolia")).map((s) => s.account)).toEqual([ACCOUNT]);
+  });
+
+  it("changes with sync --account, on the user's word, which drops sessions kept on the old one", async () => {
+    const { ctx } = setUp();
+    await store.saveAccount("sepolia", ACCOUNT);
+    await store.saveSessions("sepolia", [{ ...(await registration(ACCOUNT, 1001)), block: 1001 }]);
+    expect(await sync(ctx, "0xb0b")).toEqual([]);
+    expect(await store.loadAccount("sepolia")).toBe(OTHER);
+    expect(await store.loadSessions("sepolia")).toEqual([]);
+  });
+
+  it("is kept from the sessions sync finds where none was named", async () => {
+    const { ctx, out } = setUp();
+    await connect(ctx, out, options({ asks: ["send"] }));
+    registry.found = [await registration(ACCOUNT, 1001)];
+    await sync(ctx);
+    expect(await store.loadAccount("sepolia")).toBe(ACCOUNT);
+  });
+});
+
+describe("with an account and no session", () => {
+  it("reads what the account holds, and status names it", async () => {
+    const { ctx, out, results, balanceReads } = setUp({ balances: new Map([[ACCOUNT, 9n * ONE]]) });
+    await store.saveAccount("sepolia", ACCOUNT);
+    await balance(ctx, out, []);
+    expect(balanceReads).toEqual([ACCOUNT]);
+    expect(results.at(-1)).toMatchObject({ account: "0xa11ce", balances: [{ symbol: "STRK", amount: "9" }] });
+    await status(ctx, out);
+    expect(results.at(-1)).toMatchObject({ account: "0xa11ce", sessions: [] });
+  });
+
+  it("refuses to read a budget or to send, and says to ask for permissions with a link", async () => {
+    const { ctx, out } = setUp();
+    await store.saveAccount("sepolia", ACCOUNT);
+    for (const refused of [budget(ctx, out), send(ctx, out, ["1", "STRK", "0x123"])]) {
+      const refusal = await refusalOf(refused);
+      expect(refusal.code).toBe("no_session");
+      expect(refusal.message).toBe("No permissions yet");
+      expect(refusal.next).toContain("outis connect");
+    }
+  });
+
+  it("reads the account of a session that has ended, for a bot set up before 0.3.0", async () => {
+    const { ctx, out, balanceReads } = setUp();
+    await store.saveSessions("sepolia", [{ ...(await registration(ACCOUNT, 1001, { expiresAt: NOW - 1n })), block: 1001 }]);
+    await balance(ctx, out, []);
+    expect(balanceReads).toEqual([ACCOUNT]);
+  });
+
+  it("says it isn't connected where neither an account nor a session is kept", async () => {
+    const { ctx, out } = setUp();
+    expect((await refusalOf(balance(ctx, out, []))).code).toBe("not_connected");
+  });
+});
+
+// One account for everything a bot does (the review of 2026-11-29, Codex's F2 and the optimizer's note).
+// A bot set up before 0.3.0 has sessions and no account.json: its account is the one its sessions are on.
+describe("a bot's account is the one its sessions are on, for reading and for spending alike", () => {
+  it("refuses another --account for a bot set up before 0.3.0, and pins nothing", async () => {
+    const { ctx, out, classes } = setUp();
+    await store.saveSessions("sepolia", [{ ...(await registration(OTHER, 1001)), block: 1001 }]);
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
+    await connect(ctx, out, options());
+    const refusal = await refusalOf(connect(ctx, out, once({ account: "0xa11ce" })));
+    expect(refusal.code).toBe("account_changed");
+    expect(refusal.next).toContain("outis sync --account 0xa11ce");
+    expect(await store.loadAccount("sepolia")).toBeUndefined();
+    // It still reads and spends on the one account it had.
+    const { requireAccount, requireSession } = await import("../src/context.ts");
+    expect(await requireAccount(ctx)).toBe(OTHER);
+    expect((await requireSession(ctx)).account).toBe(OTHER);
+  });
+
+  it("never spends in a session kept on another account than the one it reads", async () => {
+    const { ctx, out } = setUp();
+    // Left by an earlier build, or by hand: the account kept is one, and a session is kept on another.
+    await store.saveSessions("sepolia", [{ ...(await registration(OTHER, 1001)), block: 1001 }]);
+    await store.saveAccount("sepolia", ACCOUNT);
+    const { requireAccount, requireSession } = await import("../src/context.ts");
+    expect(await requireAccount(ctx)).toBe(ACCOUNT);
+    await expect(requireSession(ctx)).rejects.toMatchObject({ code: "no_session" });
+    for (const refused of [budget(ctx, out), send(ctx, out, ["1", "STRK", "0x123"])]) expect((await refusalOf(refused)).code).toBe("no_session");
+  });
+
+  it("says it isn't connected, not that it lacks permissions, where it has no account at all", async () => {
+    const { ctx, out } = setUp();
+    for (const refused of [budget(ctx, out), send(ctx, out, ["1", "STRK", "0x123"])]) expect((await refusalOf(refused)).code).toBe("not_connected");
+  });
+});

@@ -1,12 +1,13 @@
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { toHex } from "@outis-wallet/agent/core";
-import { SessionKey, type Session } from "@outis-wallet/agent";
+import { SessionKey, type AgentRequest, type Session } from "@outis-wallet/agent";
 import { home } from "./config.ts";
 
 // The CLI's files, one directory per network:
 //   key.json       the session key (mode 0600: whoever reads it can act within the session)
 //   request.json   what the CLI asked the keychain for, while it waits
+//   account.json   the agent's account, as the user named it (`--account`) or as its sessions are on
 //   sessions.json  the sessions registered for the key, as found on-chain
 //   pool.json      the account's viewing key in its session's privacy pool and the prover it may be
 //                  sent to, once the user handed them over (mode 0600: whoever reads it can read the
@@ -25,6 +26,11 @@ export type PendingRequest = {
   metadata: string;
   /** Where to start looking for the registration: the block when the request was made. */
   fromBlock: number;
+  /**
+   * The request as the link carries it (since 0.3.0). `connect --wait` prints the same link again and
+   * knows what was asked for. A file written before 0.3.0 has none.
+   */
+  request?: AgentRequest;
 };
 
 function directory(network: string): string {
@@ -117,7 +123,77 @@ export async function saveRequest(network: string, request: PendingRequest): Pro
   await writePrivate(join(directory(network), "request.json"), request);
 }
 
-/** Once its session is found, a request is done: the next `connect` asks for a new session. */
+/** The agent's account, once the user named it or a session was found on it. */
+export async function loadAccount(network: string): Promise<bigint | undefined> {
+  const stored = await readJson<{ account: string }>(join(directory(network), "account.json"));
+  return stored && BigInt(stored.account);
+}
+
+export async function saveAccount(network: string, account: bigint): Promise<void> {
+  await writePrivate(join(directory(network), "account.json"), { account: toHex(account) });
+}
+
+/**
+ * A transaction this CLI sent whose result it couldn't learn: its hash, the account it is from, the
+ * nonce it carries and when it was sent (ms). Until the network has said what became of it, a new
+ * transaction of that account takes its nonce (act.ts). A file without all four isn't one.
+ */
+export type Unconfirmed = { hash: bigint; account: bigint; nonce: bigint; at: number };
+
+export async function loadUnconfirmed(network: string): Promise<Unconfirmed | undefined> {
+  const stored = await readJson<{ hash?: unknown; account?: unknown; nonce?: unknown; at?: unknown }>(join(directory(network), "unconfirmed.json"));
+  if (!stored || typeof stored.hash !== "string" || typeof stored.account !== "string" || typeof stored.nonce !== "string" || typeof stored.at !== "number") return undefined;
+  try {
+    return { hash: BigInt(stored.hash), account: BigInt(stored.account), nonce: BigInt(stored.nonce), at: stored.at };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveUnconfirmed(network: string, sent: Unconfirmed | undefined): Promise<void> {
+  const path = join(directory(network), "unconfirmed.json");
+  if (sent) await writePrivate(path, { hash: toHex(sent.hash), account: toHex(sent.account), nonce: toHex(sent.nonce), at: sent.at });
+  else await rm(path, { force: true });
+}
+
+/** How long a send's lock is believed where its process can't be seen to have ended. A send waits a few minutes at most. */
+const SEND_LOCK_MS = 15 * 60_000;
+
+/**
+ * Takes the network's send lock, so that one command at a time reads what was sent before, reads the
+ * nonce and submits. Two commands started together both found nothing unconfirmed, and the second
+ * went out at the next nonce: one payment made twice (the pentest of 2026-12-08, CLI F1). Returns the
+ * function that releases it, or undefined where another command holds it. A lock left by a process
+ * that has ended, or older than fifteen minutes, is taken over.
+ */
+export async function takeSendLock(network: string): Promise<(() => Promise<void>) | undefined> {
+  const path = join(directory(network), "sending.lock");
+  await mkdir(directory(network), { recursive: true, mode: 0o700 });
+  for (const lastTry of [false, true]) {
+    try {
+      const handle = await open(path, "wx", 0o600);
+      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
+      await handle.close();
+      return () => rm(path, { force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const held = await readJson<{ pid?: unknown; at?: unknown }>(path);
+      const age = typeof held?.at === "number" ? Date.now() - held.at : Infinity;
+      let running = false;
+      try {
+        // Signal 0 sends nothing: it only says whether the process is there.
+        if (typeof held?.pid === "number") running = process.kill(held.pid, 0);
+      } catch {
+        running = false;
+      }
+      if (lastTry || (running && age >= 0 && age < SEND_LOCK_MS)) return undefined;
+      await rm(path, { force: true });
+    }
+  }
+  return undefined;
+}
+
+/** Once it is answered, a request is done: the next `connect` asks anew. */
 export async function clearRequest(network: string): Promise<void> {
   await rm(join(directory(network), "request.json"), { force: true });
 }
@@ -125,6 +201,19 @@ export async function clearRequest(network: string): Promise<void> {
 /** The newest session that hasn't expired, or undefined. */
 export function currentSession(sessions: StoredSession[], now: bigint): StoredSession | undefined {
   return sessions.filter((s) => s.session.expiresAt >= now).sort((a, b) => b.block - a.block)[0];
+}
+
+/**
+ * The account the newest session is on, whether that session has ended or not. A bot set up before
+ * 0.3.0 has no account.json, and this is its account.
+ */
+export function newestAccount(sessions: StoredSession[]): bigint | undefined {
+  return [...sessions].sort((a, b) => b.block - a.block)[0]?.account;
+}
+
+/** The agent's account is the one kept in account.json, or else the one its newest session is on. It is undefined where neither is kept. */
+export async function agentAccount(network: string): Promise<bigint | undefined> {
+  return (await loadAccount(network)) ?? newestAccount(await loadSessions(network));
 }
 
 type StoredPoolAccess = { account: string; pool: string; viewingKey: string; prover: string; lastFee?: string };

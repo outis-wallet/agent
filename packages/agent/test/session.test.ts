@@ -188,6 +188,7 @@ describe("session pool signatures", () => {
     expect(() => sessionPoolSignature({ ...args, key: SessionKey.fromPrivateKey("0x54321") })).toThrow("The session key doesn't match the session");
   });
 
+  // 200 rounds of signing and verifying take about 5 s, vitest's default limit, so it gets its own.
   it("never signs for one kind what it signs for another, over any hash", () => {
     // One session and one hash under all three kinds: the tags differ pairwise, and the key's signature
     // for the pool is over another felt than its signature for a transaction or a message of that hash.
@@ -211,7 +212,7 @@ describe("session pool signatures", () => {
       expect(transaction.length).toBe(pool.length + 1);
     }
     expect(new Set(Object.values(SESSION_KIND)).size).toBe(3);
-  });
+  }, 30_000);
 });
 
 describe("session message signatures", () => {

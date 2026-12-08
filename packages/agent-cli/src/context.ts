@@ -1,7 +1,7 @@
 import { Rpc } from "@outis-wallet/agent/core";
 import { network, type Network } from "./config.ts";
 import { CliError } from "./output.ts";
-import { currentSession, loadSessions, type StoredSession } from "./store.ts";
+import { agentAccount, currentSession, loadSessions, type StoredSession } from "./store.ts";
 
 export type Context = {
   network: Network;
@@ -26,11 +26,38 @@ export function context(networkName?: string): Context {
   };
 }
 
-/** The session to act in: the newest registered one that hasn't expired. */
+/**
+ * The agent's account: the one kept in account.json, else the one its newest session is on, ended or
+ * not. Reading what it holds needs no session.
+ */
+export async function requireAccount(ctx: Context): Promise<bigint> {
+  const account = await agentAccount(ctx.network.name);
+  if (account !== undefined) return account;
+  throw new CliError(
+    "not_connected",
+    "Not connected to an account yet",
+    "Ask the user to add you in their Outis wallet (Accounts → Add account → AI agent), then follow the message it shows",
+  );
+}
+
+/**
+ * The sessions kept on the agent's account, which is the one every read shows (requireAccount). A
+ * session kept on any other account is never acted in.
+ */
+export async function ownSessions(ctx: Context): Promise<StoredSession[]> {
+  const account = await requireAccount(ctx);
+  return (await loadSessions(ctx.network.name)).filter((s) => s.account === account);
+}
+
+/** The session to act in: the newest one on the agent's account that hasn't expired. */
 export async function requireSession(ctx: Context): Promise<StoredSession> {
-  const sessions = await loadSessions(ctx.network.name);
+  const sessions = await ownSessions(ctx);
   if (sessions.length === 0) {
-    throw new CliError("no_session", "No session yet", "Run `outis connect` and have the user approve it");
+    throw new CliError(
+      "no_session",
+      "No permissions yet",
+      "When a task needs one, run `outis connect` with what it needs (--ask, --method, --message), and send the user the link and the code it prints",
+    );
   }
   const current = currentSession(sessions, await ctx.now());
   if (!current) {

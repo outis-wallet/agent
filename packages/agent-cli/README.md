@@ -15,15 +15,22 @@ transaction signed with that key, on-chain, and runs it only if it fits the sess
 A leaked session key can spend no more than its session allows, and it can never reach the user's own
 accounts. [How it works](https://github.com/outis-wallet/agent#the-agent-never-holds-a-private-key-to-an-account).
 
+The user adds the bot in the Outis wallet first (Accounts → Add account → AI agent). The wallet
+gives the bot a message with its account's address, and the bot connects without asking for anything:
+
 ```bash
 npm i -g @outis-wallet/agent-cli
-outis connect --name "Trader" --ask send,swap --json
+outis connect --name "Trader" --json                        # the link and code for the user
+outis connect --wait --account 0x… --json                   # finishes once the account is deployed
+outis balance --json                                        # it can read, but not act, until it asks
 ```
 
 `connect` prints a link and a 16-digit code. The user opens the link in the Outis wallet (the Chrome
-extension), checks the code, chooses what the bot may do and its limits, and approves. Then:
+extension), checks the code, funds the account and approves. When a task needs more, the bot asks for
+a session and proposes its limits. The user sees them, changes any they want, and approves:
 
 ```bash
+outis connect --name "Trader" --ask send,swap --limit 10:STRK --for 1d --json   # limits it proposes
 outis connect --wait --json   # picks the session up once it is registered
 outis budget --json           # what is left to spend
 outis send 1 STRK 0x… --json  # a transfer within the budget

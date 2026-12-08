@@ -13,20 +13,30 @@ const HELP = `outis: an Outis agent account, driven by a session the user approv
 Usage: outis <command> [options]
 
   connect [--name N] [--ask send,swap,sign] [--method <contract>:<entrypoint>[:<why>]]...
-          [--message <typed-data.json>]... [--wait]
+          [--message <typed-data.json>]... [--limit <amount>:<token>]... [--fees <STRK>]
+          [--for 1d|7d|30d] [--wait] [--account <address>]
                          ask the user for a session: prints a link to approve.
                          --ask names actions the keychain knows; --method asks for any other
-                         contract method, --message for a kind of message (from an example)
+                         contract method, --message for a kind of message (from an example).
+                         --limit proposes what the session may spend of a token in all, --fees
+                         its fee budget in all (2 STRK), --for how long it lasts (7 days). The
+                         user can change any of them.
+                         With none of them, the link only connects you to the account the user
+                         set up for you: --wait --account <address> finishes once it is deployed
   sync [--account <address>]
-                         look for sessions the user approved. --account says which account is
-                         the user's, where sessions for the key turn up on more than one
-  status                 network, key, sessions
-  balance [token...]     what the account holds
+                         look for sessions the user approved. --account names your account, as
+                         the user's wallet shows it, where it changed or sessions for the key
+                         turn up on more than one
+  status                 network, key, account, sessions
+  balance [token...]     what the account holds (no session needed)
   budget                 what the session may still spend, and pay in fees
   send <amount> <token> <recipient>
                          send tokens (token: STRK, ETH, USDC... or an address)
   execute <contract> <entrypoint> [calldata...]
                          any call the session allows (calldata: felts, u256:N)
+  execute --calls <calls.json | ->
+                         several calls in one transaction, in order, all or none: a JSON array of
+                         {"contract": "0x…", "entrypoint": "name", "calldata": ["…"]} (1 to 16)
   call <contract> <entrypoint> [calldata...]
                          read a contract
   sign <typed-data.json | -> [--min-life seconds]
@@ -64,10 +74,14 @@ async function main(argv: string[]): Promise<number> {
       ask: { type: "string", default: "" },
       method: { type: "string", multiple: true, default: [] },
       message: { type: "string", multiple: true, default: [] },
+      limit: { type: "string", multiple: true, default: [] },
+      fees: { type: "string" },
+      for: { type: "string" },
       wait: { type: "boolean", default: false },
       timeout: { type: "string", default: "600" },
       "min-life": { type: "string", default: "86400" },
       account: { type: "string" },
+      calls: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -90,6 +104,9 @@ async function main(argv: string[]): Promise<number> {
           asks: values.ask ? values.ask.split(",").map((a) => a.trim()).filter(Boolean) : [],
           methods: values.method,
           messages: values.message,
+          limits: values.limit,
+          fees: values.fees,
+          for: values.for,
           wait: values.wait,
           timeoutSeconds: Number(values.timeout),
           account: values.account,
@@ -111,7 +128,7 @@ async function main(argv: string[]): Promise<number> {
         await send(ctx, out, args);
         break;
       case "execute":
-        await execute(ctx, out, args);
+        await execute(ctx, out, args, values.calls);
         break;
       case "call":
         await call(ctx, out, args);

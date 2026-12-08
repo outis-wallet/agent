@@ -15,7 +15,11 @@ export type ErrorCode =
   | "no_prover"
   | "not_screened"
   | "signed_not_sent"
+  | "sent_unconfirmed"
+  | "busy"
   | "ambiguous_account"
+  | "account_changed"
+  | "not_connected"
   | "rpc"
   | "reverted"
   | "unknown";

@@ -1,4 +1,4 @@
-import { base64UrlDecode, base64UrlEncode, selector, signerGuid, toHex, utf8 } from "./core/index.ts";
+import { ETH, SN_SEPOLIA, STRK, USDC, USDC_SEPOLIA, base64UrlDecode, base64UrlEncode, selector, signerGuid, toHex, utf8, type Token } from "./core/index.ts";
 import { structHash, typeHash } from "@outis-wallet/typed-data";
 import type { TypedData } from "starknet";
 
@@ -21,6 +21,33 @@ export type RequestedMessage = {
   why?: string;
 };
 
+/** How many days a session can last, as the keychain offers it. */
+export const SESSION_DAYS = [1, 7, 30] as const;
+
+/**
+ * The tokens a session's spending can be given a budget in, on a network: the ones the keychain's
+ * approval has a budget for. The keychain refuses a link that proposes a budget in any other token, so
+ * the CLI refuses such a flag before it prints a link (found by the differential test of 2026-12-08).
+ */
+export function limitTokens(chainId: bigint): Token[] {
+  return [STRK, ETH, chainId === SN_SEPOLIA ? USDC_SEPOLIA : USDC];
+}
+
+/**
+ * The limits an agent proposes for the session it asks for (since 0.3.0). The keychain shows them as
+ * the agent asked, and the user can change any of them before approving. Each is a total for the whole
+ * session: nothing renews within it (user, 2026-12-08). Amounts are in each token's base units, written
+ * as decimal digits.
+ */
+export type RequestedLimits = {
+  /** What the session may spend in all, per token, by the token's address. */
+  spending: { token: string; amount: string }[];
+  /** What the session's transactions may pay in fees in all, in fri. */
+  fees: string;
+  /** How long the session lasts, in days: one of SESSION_DAYS. */
+  days: number;
+};
+
 export type AgentRequest = {
   v: 1;
   chainId: string;
@@ -37,6 +64,8 @@ export type AgentRequest = {
   methods: RequestedMethod[];
   /** Kinds of SNIP-12 revision 1 message to sign, by domain and primary type. */
   messages: RequestedMessage[];
+  /** The limits the agent proposes. Absent in a request that proposes none, or from a CLI before 0.3.0. */
+  limits?: RequestedLimits;
 };
 
 /**
@@ -67,6 +96,32 @@ export class InvalidAgentRequestError extends Error {
 const isHex = (value: unknown): value is string => typeof value === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(value);
 const ENTRYPOINT = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_TEXT = 200;
+/** The most tokens a request may limit. The keychain budgets fewer. */
+const MAX_LIMITED_TOKENS = 8;
+const MAX_U128 = (1n << 128n) - 1n;
+/** An amount as decimal digits, with no sign and no leading zero, that fits 128 bits. */
+const isAmount = (value: unknown): value is string => typeof value === "string" && /^(0|[1-9][0-9]{0,38})$/.test(value) && BigInt(value) <= MAX_U128;
+
+/**
+ * The limits a request proposes, checked: every field there and of its kind, each token once, the
+ * amounts within 128 bits, and the days among those the keychain offers. They are written again from
+ * what was checked, so nothing else the link carried comes through. A period from an earlier link is
+ * left out the same way, since the limits are totals.
+ */
+function readLimits(value: unknown): RequestedLimits {
+  const l = value as Partial<RequestedLimits> | null;
+  if (typeof l !== "object" || l === null || Array.isArray(l)) throw new InvalidAgentRequestError("bad limits");
+  if (!Array.isArray(l.spending) || l.spending.length > MAX_LIMITED_TOKENS) throw new InvalidAgentRequestError("bad spending limits");
+  const spending = l.spending.map((limit: unknown) => {
+    const { token, amount } = (limit ?? {}) as { token?: unknown; amount?: unknown };
+    if (!isHex(token) || !isAmount(amount)) throw new InvalidAgentRequestError("bad spending limit");
+    return { token: toHex(BigInt(token)), amount };
+  });
+  if (new Set(spending.map((limit) => limit.token)).size !== spending.length) throw new InvalidAgentRequestError("a token is limited twice");
+  if (!isAmount(l.fees)) throw new InvalidAgentRequestError("bad fee budget");
+  if (!(SESSION_DAYS as readonly unknown[]).includes(l.days)) throw new InvalidAgentRequestError("bad session length");
+  return { spending, fees: l.fees, days: l.days as number };
+}
 
 /**
  * Reads a request from a location's fragment, or undefined if the fragment isn't one. Checks what can
@@ -112,6 +167,9 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
     if (domainHash !== BigInt(m.domainHash)) throw new InvalidAgentRequestError(`${m.primaryType}'s domain doesn't hash to what it claims`);
     if (kindHash !== BigInt(m.typeHash)) throw new InvalidAgentRequestError(`${m.primaryType}'s type doesn't hash to what it claims`);
   }
+  // Limits are for a session, so a request that only connects the bot proposes none.
+  const limits = r.limits === undefined ? undefined : readLimits(r.limits);
+  if (limits && r.asks.length === 0 && r.methods.length === 0 && r.messages.length === 0) throw new InvalidAgentRequestError("limits for a request that asks for nothing");
   return {
     v: 1,
     chainId: r.chainId,
@@ -122,6 +180,7 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
     asks: r.asks,
     methods: r.methods,
     messages: r.messages,
+    ...(limits && { limits }),
   };
 }
 

@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import {
   RpcError,
   STRK,
@@ -15,7 +16,7 @@ import { MethodNotAllowedError, prepareSessionInvoke, sessionProofs, submitSessi
 import type { TransactionProof } from "@outis-wallet/agent/core";
 import { type Context, requireSession } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
-import { loadKey, type StoredSession } from "../store.ts";
+import { loadKey, loadUnconfirmed, saveUnconfirmed, takeSendLock, type StoredSession, type Unconfirmed } from "../store.ts";
 import { remaining, resolveToken } from "./read.ts";
 
 // Sending transactions in the session. Everything that can be checked before sending is: the method is
@@ -24,23 +25,43 @@ import { remaining, resolveToken } from "./read.ts";
 
 const HOUR = 3600n;
 
+/** The largest felt, which is the field's prime less one. */
+const FELT_MAX = (1n << 251n) + 17n * (1n << 192n);
+const U256_MAX = (1n << 256n) - 1n;
+const NUMBER = /^(0x[0-9a-fA-F]+|[0-9]+)$/;
+
+/**
+ * A number of the calldata, written in decimal digits or as 0x and hex digits, and no more than `max`.
+ * Anything else is refused. `BigInt` alone reads "" and "u256:" as 0, takes "-1" and spaces, and has no
+ * upper bound, so until 2026-12-08 such a value went out as calldata.
+ */
+function numberIn(text: string, max: bigint): bigint {
+  if (!NUMBER.test(text)) throw new SyntaxError(`"${text}" isn't a number`);
+  const value = BigInt(text);
+  if (value > max) throw new RangeError(`${text} is too large`);
+  return value;
+}
+
 function felt(text: string): bigint[] {
   // u256:N splits a number into its two felts, as Cairo serializes a u256
   if (text.startsWith("u256:")) {
-    const value = BigInt(text.slice(5));
+    const value = numberIn(text.slice(5), U256_MAX);
     return [value & ((1n << 128n) - 1n), value >> 128n];
   }
-  return [BigInt(text)];
+  return [numberIn(text, FELT_MAX)];
 }
 
 export function parseCalldata(args: string[]): bigint[] {
   return args.flatMap(felt);
 }
 
+/** What to do once the fee budget is used up. A total never resets, so only `outis budget` says whether waiting helps. */
+export const FEE_BUDGET_NEXT = "Run `outis budget`. Where it shows no reset, the budget is a total: ask the user for a new session with `outis connect`";
+
 /** Maps a contract's refusal (from an estimate or a receipt) to the CLI's error codes. */
 function explain(reason: string): CliError {
   if (reason.includes("session/spending-limit")) return new CliError("over_budget", "Over the session's spending limit", "Run `outis budget`, or ask the user for more");
-  if (reason.includes("session/fee-limit")) return new CliError("over_budget", "Over the session's fee budget", "Run `outis budget`, or wait for it to reset");
+  if (reason.includes("session/fee-limit")) return new CliError("over_budget", "Over the session's fee budget", FEE_BUDGET_NEXT);
   if (reason.includes("session/no-transactions")) return new CliError("method_not_allowed", "This session can't send transactions", "Ask the user for a session with a fee budget: `outis connect`");
   if (reason.includes("session/expiring") || reason.includes("session/expired")) return new CliError("session_expired", "The session expires within the hour", "Run `outis connect` for a new one");
   if (reason.includes("session/revoked")) return new CliError("session_expired", "The user revoked the session", "Run `outis connect` for a new one");
@@ -104,8 +125,90 @@ export async function checkBeforeSending(ctx: Context, stored: StoredSession, ca
   }
   const fees = await feesLeft(ctx, stored, now);
   if (fees.left === 0n) {
-    throw new CliError("over_budget", "Over the session's fee budget", "Run `outis budget`, or wait for it to reset", { feesLeft: strkAmount(fees.left), resetsAt: fees.resetsAt === undefined ? null : Number(fees.resetsAt) });
+    throw new CliError("over_budget", "Over the session's fee budget", FEE_BUDGET_NEXT, { feesLeft: strkAmount(fees.left), resetsAt: fees.resetsAt === undefined ? null : Number(fees.resetsAt) });
   }
+}
+
+/** How long a transaction the node doesn't know is waited for before a new one may take its place. */
+const UNCONFIRMED_MS = 10 * 60_000;
+
+/**
+ * The node's errors that say a transaction was refused before it was taken: its class or contract
+ * isn't there, its nonce, its fee, its validation, its sender, its version, or the request itself is
+ * malformed (the Starknet JSON-RPC spec's codes, and JSON-RPC's own -32600 to -32602).
+ */
+const REFUSALS = new Set([20, 28, 40, 41, 52, 53, 54, 55, 56, 57, 58, 60, 61, 62, -32600, -32601, -32602]);
+
+/**
+ * Whether the node itself refused a request, which means nothing was sent. Only an error known to say
+ * so counts (REFUSALS). A lost or unreadable answer doesn't, nor an HTTP status, nor any other error:
+ * an internal or server error may come after the transaction was passed on, "duplicate transaction"
+ * (59) says it is already known, and a code this list doesn't name says nothing either way (Neon's
+ * review and the pentest of 2026-12-08). After those, the transaction may have gone out.
+ */
+function refusedByNode(error: unknown): boolean {
+  return error instanceof RpcError && !error.message.startsWith("RPC endpoint answered HTTP") && REFUSALS.has(error.code);
+}
+
+/** A transaction that was or may have been sent, whose result isn't known. Sending again could pay twice. */
+function unconfirmed(hash: bigint, what: string): CliError {
+  return new CliError(
+    "sent_unconfirmed",
+    what,
+    `Run \`outis tx ${toHex(hash)} --wait\`. Send again only if it failed, or if the network still doesn't know it after ten minutes: sending again now may pay twice`,
+    { transaction: toHex(hash) },
+  );
+}
+
+/**
+ * Before anything new is sent: what became of a transaction sent before whose result wasn't learned.
+ * Only a refusal means "not sent". A send whose answer was lost left the bot with an error, and
+ * running the command again built a second payment at the next nonce (the pentest of 2026-11-30, CLI
+ * F5). The run is refused while that transaction may still be applied, and once more when it turns
+ * out to have gone through, so that the bot looks before it sends again.
+ *
+ * A node that doesn't know the transaction hasn't refused it, however long ago it was sent. Until
+ * 2026-12-08 it was taken for lost after ten minutes, and the next send went out at whatever nonce the
+ * node then gave, so both could be applied (Codex's review of that day, R2-2). Now a transaction the
+ * node still doesn't know after ten minutes may be replaced, never joined: this returns its nonce, and
+ * the new transaction carries it, so the network applies one of the two at most.
+ */
+async function settleUnconfirmed(ctx: Context): Promise<Unconfirmed | undefined> {
+  const name = ctx.network.name;
+  const kept = await loadUnconfirmed(name);
+  if (!kept) return undefined;
+  const receipt = await ctx.rpc.receipt(kept.hash);
+  if (receipt) {
+    await saveUnconfirmed(name, undefined);
+    if (receipt.execution_status === "REVERTED") return undefined;
+    throw new CliError(
+      "sent_unconfirmed",
+      "Your last transaction went through after all",
+      `It is ${toHex(kept.hash)}. Check what it did before you send anything again: running the same command again would do it twice`,
+      { transaction: toHex(kept.hash) },
+    );
+  }
+  const status = await ctx.rpc.transactionStatus(kept.hash);
+  if (status?.finality_status === "REJECTED") {
+    await saveUnconfirmed(name, undefined);
+    return undefined;
+  }
+  if (status !== undefined) throw unconfirmed(kept.hash, "Your last transaction is still on its way");
+  // The node doesn't know it. Its account's nonce says whether it can still be applied.
+  if ((await ctx.rpc.nonce(kept.account)) > kept.nonce) {
+    // Its place was taken, by itself or by another transaction. Either way it can't be applied later.
+    await saveUnconfirmed(name, undefined);
+    throw new CliError(
+      "sent_unconfirmed",
+      "Your last transaction's result isn't known, and it or another transaction has gone through in its place",
+      `It is ${toHex(kept.hash)}. Check what happened with \`outis balance\` before you send anything again: running the same command again may do it twice`,
+      { transaction: toHex(kept.hash) },
+    );
+  }
+  // Given ten minutes to show up, by this machine's clock. A clock set back doesn't lengthen the wait.
+  const age = Date.now() - kept.at;
+  if (age >= 0 && age <= UNCONFIRMED_MS) throw unconfirmed(kept.hash, "Your last transaction may still be on its way");
+  return kept;
 }
 
 /**
@@ -122,7 +225,34 @@ export async function act(
   options: { proof?: TransactionProof; stored?: StoredSession } = {},
 ): Promise<{ feeMax: bigint }> {
   const { proof } = options;
+  // A private action has its own record of what was signed and not sent (private.ts, signedNotSent).
+  const guarded = proof === undefined;
+  // One send at a time, from before what was sent earlier is looked at until this one's result is known.
+  const release = guarded ? await takeSendLock(ctx.network.name) : () => Promise.resolve();
+  if (!release) throw new CliError("busy", "Another outis command is sending a transaction now", "Wait for it to finish, then run this again. Don't send the same thing twice");
+  try {
+    return await sendLocked(ctx, out, calls, outgoing, summary, options, guarded);
+  } finally {
+    await release();
+  }
+}
+
+/** `act`, once it holds the send lock. */
+async function sendLocked(
+  ctx: Context,
+  out: Printer,
+  calls: Call[],
+  outgoing: { token: Token; amount: bigint }[],
+  summary: string,
+  options: { proof?: TransactionProof; stored?: StoredSession },
+  guarded: boolean,
+): Promise<{ feeMax: bigint }> {
+  const { proof } = options;
+  // The nonce of an earlier transaction that may still be applied, which this one must then take.
+  const earlier = guarded ? await settleUnconfirmed(ctx) : undefined;
   const stored = options.stored ?? (await requireSession(ctx));
+  // Only on the account it was sent from. A bot whose account changed since shares no nonce with it.
+  const takes = earlier?.account === stored.account ? earlier.nonce : undefined;
   const key = (await loadKey(ctx.network.name))!;
   await checkBeforeSending(ctx, stored, calls, outgoing);
   const now = await ctx.now();
@@ -130,7 +260,7 @@ export async function act(
   const chainId = await ctx.chainId();
   let prepared;
   try {
-    prepared = await prepareSessionInvoke(ctx.rpc, { chainId, sender: stored.account, session: stored.session, signer: key.signer, calls, proof });
+    prepared = await prepareSessionInvoke(ctx.rpc, { chainId, sender: stored.account, session: stored.session, signer: key.signer, calls, proof, ...(takes !== undefined && { nonce: takes }) });
   } catch (error) {
     const reason = reasonOf(error);
     if (reason) throw explain(reason);
@@ -138,7 +268,7 @@ export async function act(
   }
   const fees = await feesLeft(ctx, stored, now);
   if (prepared.fee.max > fees.left) {
-    throw new CliError("over_budget", "Over the session's fee budget", "Run `outis budget`, or wait for it to reset", {
+    throw new CliError("over_budget", "Over the session's fee budget", FEE_BUDGET_NEXT, {
       feesLeft: strkAmount(fees.left),
       needed: strkAmount(prepared.fee.max),
       resetsAt: fees.resetsAt === undefined ? null : Number(fees.resetsAt),
@@ -152,29 +282,61 @@ export async function act(
     });
   }
 
-  let transactionHash: bigint;
+  // The transaction's hash is the one that was signed. The node's answer isn't taken for it: a node
+  // that names another transaction can't have that one's result read as this one's (Neon's review of
+  // 2026-12-08, F2).
+  const transactionHash = prepared.hash;
+  // Kept before it goes out, so that a run cut short while it is sent still knows of it. From here on
+  // it may be sent, whatever is answered, and a run after a lost answer doesn't send a second one.
+  if (guarded) await saveUnconfirmed(ctx.network.name, { hash: transactionHash, account: prepared.sender, nonce: prepared.nonce, at: Date.now() });
   try {
-    transactionHash = await submitSessionInvoke(ctx.rpc, prepared, key);
-    const receipt = await ctx.rpc.waitForTransaction(transactionHash);
-    const after = await ctx.now();
-    const feesAfter = await feesLeft(ctx, stored, after);
-    const fee = BigInt(receipt.actual_fee?.amount ?? 0);
-    // amounts in whole STRK; what the fee budget was charged is the most the transaction could cost
-    out.result(
-      {
-        transaction: toHex(transactionHash),
-        account: toHex(stored.account),
-        fee: strkAmount(fee),
-        feeCharged: strkAmount(prepared.fee.max),
-        feesLeft: strkAmount(feesAfter.left),
-      },
-      [`${summary}: ${toHex(transactionHash)}`, `fee ${formatAmount(fee, 18)} STRK, ${formatAmount(feesAfter.left, 18)} STRK left for fees`],
-    );
+    await submitSessionInvoke(ctx.rpc, prepared, key);
   } catch (error) {
+    // Only the node's own refusal means it wasn't sent. Anything else may have gone out: an answer
+    // that was lost, and also an HTTP 502 or 429 or an answer that can't be read, which arrive as an
+    // RpcError too. Until 2026-12-08 every RpcError read as a refusal, and the next run paid again.
+    if (guarded && !refusedByNode(error)) throw unconfirmed(transactionHash, "The transaction may have been sent, and the answer was lost");
+    // Refused, so it wasn't sent. Where it was to take an earlier transaction's place, that one is
+    // kept again: a refusal at its nonce most likely means it took the nonce itself, and the next run
+    // then says so. Cleared instead, the next run paid again unwarned (Mythos's review of 2026-12-08, R3-2).
+    if (guarded) await saveUnconfirmed(ctx.network.name, takes !== undefined ? earlier : undefined);
     const reason = reasonOf(error);
     if (reason) throw explain(reason);
     throw error;
   }
+  let receipt;
+  try {
+    receipt = await ctx.rpc.waitForTransaction(transactionHash);
+  } catch (error) {
+    // It reverted, which is a result: nothing of it is still on its way.
+    if (error instanceof TransactionRevertedError) {
+      if (guarded) await saveUnconfirmed(ctx.network.name, undefined);
+      throw explain(reasonOf(error) ?? "reverted");
+    }
+    // Any other failure of the wait says nothing of the transaction, which was sent.
+    if (guarded) throw unconfirmed(transactionHash, "The transaction was sent, and its result isn't known yet");
+    const reason = reasonOf(error);
+    if (reason) throw explain(reason);
+    throw error;
+  }
+  if (guarded) await saveUnconfirmed(ctx.network.name, undefined);
+  // It went through. What is left for fees is read for the bot's sake, and a read that fails now must
+  // not turn a payment that was made into an error: `outis budget` says what is left.
+  const feesAfter = await Promise.resolve()
+    .then(async () => (await feesLeft(ctx, stored, await ctx.now())).left)
+    .catch(() => undefined);
+  const fee = BigInt(receipt.actual_fee?.amount ?? 0);
+  // amounts in whole STRK; what the fee budget was charged is the most the transaction could cost
+  out.result(
+    {
+      transaction: toHex(transactionHash),
+      account: toHex(stored.account),
+      fee: strkAmount(fee),
+      feeCharged: strkAmount(prepared.fee.max),
+      feesLeft: feesAfter === undefined ? null : strkAmount(feesAfter),
+    },
+    [`${summary}: ${toHex(transactionHash)}`, `fee ${formatAmount(fee, 18)} STRK${feesAfter === undefined ? "" : `, ${formatAmount(feesAfter, 18)} STRK left for fees`}`],
+  );
   return { feeMax: prepared.fee.max };
 }
 
@@ -183,16 +345,82 @@ export async function send(ctx: Context, out: Printer, [amountText, tokenArg, to
   const token = await resolveToken(ctx, tokenArg);
   const amount = parseAmount(amountText, token.decimals);
   if (amount === undefined || amount === 0n) throw new CliError("usage", `"${amountText}" isn't an amount of ${token.symbol}`);
-  if (!/^0x[0-9a-fA-F]{1,64}$/.test(to)) throw new CliError("usage", `"${to}" isn't an address`);
+  if (!isAddress(to)) throw new CliError("usage", `"${to}" isn't an address`);
   const call = transferCall(token, BigInt(to), amount);
   await act(ctx, out, [call], [{ token, amount }], `sent ${amountText} ${token.symbol} to ${to}`);
 }
 
-export async function execute(ctx: Context, out: Printer, [contract, entrypoint, ...calldata]: string[]): Promise<void> {
-  if (!contract || !entrypoint) throw new CliError("usage", "outis execute <contract> <entrypoint> [calldata...]");
-  const call: Call = { to: BigInt(contract), selector: selector(entrypoint), calldata: parseCalldata(calldata) };
-  // What the call sends out isn't known here: the contract's spending limits still apply
-  await act(ctx, out, [call], [], `${entrypoint} on ${contract}`);
+/** The most calls one transaction may make with `outis execute --calls`. */
+export const MAX_CALLS = 16;
+const ENTRYPOINT = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const ADDRESS = /^0x[0-9a-fA-F]{1,64}$/;
+/**
+ * Whether `text` is a contract's address: hex, not zero, and within the 251 bits an address has. The
+ * hex alone let through numbers no address can be, up to 2^256, which the differential test against
+ * starknet.js found at 20,000 rounds (2026-12-08). Such a call was refused later, with no usage error.
+ */
+const isAddress = (text: string): boolean => ADDRESS.test(text) && BigInt(text) !== 0n && BigInt(text) < 1n << 251n;
+
+/**
+ * The calls `outis execute --calls` sends, from what its file holds: a JSON array of
+ * `{ "contract": "0x…", "entrypoint": "name", "calldata": ["…", "u256:N"] }`, one to sixteen of them,
+ * calldata as for a single `execute`. They go out in one transaction, in this order, so they land
+ * together or not at all: a swap's transfer to a router, the swap and taking what it bought, say.
+ */
+export function callsFrom(json: unknown): Call[] {
+  if (!Array.isArray(json) || json.length === 0 || json.length > MAX_CALLS) throw new CliError("usage", `--calls takes a JSON array of 1 to ${MAX_CALLS} calls`);
+  return json.map((entry: unknown, at) => callFrom(entry, `call ${at + 1}`));
+}
+
+/**
+ * One call, checked: its contract is an address, its entry point a method's name, and each calldata
+ * value a number that fits. `where` names it in the refusal. A single `execute` reads its arguments
+ * through this too, so a call is read one way whichever form it comes in.
+ */
+function callFrom(entry: unknown, where: string): Call {
+  const { contract, entrypoint, calldata = [] } = (entry ?? {}) as { contract?: unknown; entrypoint?: unknown; calldata?: unknown };
+  if (typeof contract !== "string" || !isAddress(contract)) throw new CliError("usage", `${where}: "contract" isn't an address`);
+  if (typeof entrypoint !== "string" || !ENTRYPOINT.test(entrypoint)) throw new CliError("usage", `${where}: "entrypoint" isn't a method's name`);
+  if (!Array.isArray(calldata) || !calldata.every((value) => typeof value === "string")) throw new CliError("usage", `${where}: "calldata" isn't a list of strings`);
+  let felts: bigint[];
+  try {
+    felts = parseCalldata(calldata);
+  } catch {
+    throw new CliError("usage", `${where}: its calldata has a value that isn't a number`);
+  }
+  return { to: BigInt(contract), selector: selector(entrypoint), calldata: felts };
+}
+
+/** What a file (or stdin, "-") holds, read as JSON. */
+async function readJson(source: string): Promise<unknown> {
+  let text: string;
+  try {
+    if (source === "-") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+      text = Buffer.concat(chunks).toString("utf8");
+    } else text = await readFile(source, "utf8");
+  } catch {
+    throw new CliError("usage", `Can't read ${source}`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new CliError("usage", `${source} isn't JSON`);
+  }
+}
+
+/**
+ * Sends one call (`outis execute <contract> <entrypoint> [calldata...]`), or several in one transaction
+ * (`outis execute --calls <file|->`). Each call must be one the session allows, or nothing is sent.
+ */
+export async function execute(ctx: Context, out: Printer, [contract, entrypoint, ...calldata]: string[], callsFile?: string): Promise<void> {
+  if (callsFile !== undefined && contract !== undefined) throw new CliError("usage", "Give the call as arguments, or the calls in --calls, not both");
+  if (callsFile === undefined && (!contract || !entrypoint)) throw new CliError("usage", "outis execute <contract> <entrypoint> [calldata...], or outis execute --calls <calls.json | ->");
+  const calls = callsFile === undefined ? [callFrom({ contract, entrypoint, calldata }, "the call")] : callsFrom(await readJson(callsFile));
+  const names = callsFile === undefined ? `${entrypoint} on ${contract}` : `${calls.length} ${calls.length === 1 ? "call" : "calls"} in one transaction`;
+  // What the calls send out isn't known here: the contract's spending limits still apply
+  await act(ctx, out, calls, [], names);
 }
 
 export async function call(ctx: Context, out: Printer, [contract, entrypoint, ...calldata]: string[]): Promise<void> {

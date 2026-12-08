@@ -4,11 +4,11 @@ import { ProvingServiceProofProvider, createPrivateTransfers } from "@starkware-
 import { PrivacyPoolABI } from "@starkware-libs/starknet-privacy-sdk/abi";
 import { ContractDiscoveryProvider } from "@starkware-libs/starknet-privacy-sdk/discovery";
 import { Contract, RpcProvider } from "starknet";
-import { type Context } from "../context.ts";
+import { type Context, ownSessions } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
 import { PoolCheckError, checkAnswer, checkSigned, type Asked, type Signed } from "../poolCheck.ts";
-import { loadKey, loadPoolAccess, loadSessions, savePoolAccess, type PoolAccess, type StoredSession } from "../store.ts";
-import { act, checkBeforeSending } from "./act.ts";
+import { loadKey, loadPoolAccess, savePoolAccess, type PoolAccess, type StoredSession } from "../store.ts";
+import { FEE_BUDGET_NEXT, act, checkBeforeSending } from "./act.ts";
 import { resolveToken, tokensOf } from "./read.ts";
 
 // The account's private side: its balance in the STRK20 privacy pool its session names, and the
@@ -61,7 +61,9 @@ type PoolSigner = { signTransaction(calls: PoolCall[], details: PoolTransactionD
  * newest session, which may be an ordinary one approved after it.
  */
 async function poolSession(ctx: Context): Promise<StoredSession> {
-  const sessions = await loadSessions(ctx.network.name);
+  // On the bot's own account, the one every other command reads and spends from (requireAccount). A
+  // session kept on another account is never acted in (the pentest of 2026-11-30, CLI F2).
+  const sessions = await ownSessions(ctx);
   if (sessions.length === 0) throw new CliError("no_session", "No session yet", "Run `outis connect` and have the user approve it");
   const now = await ctx.now();
   const live = sessions.filter((s) => s.session.expiresAt >= now);
@@ -284,7 +286,7 @@ async function privateAction(ctx: Context, out: Printer, asked: Asked, token: To
     const now = await ctx.now();
     const spent = start === 0n || (limit.period !== 0n && now - start >= limit.period) ? 0n : low + (high << 128n);
     if (limit.amount - spent < access.lastFee) {
-      throw new CliError("over_budget", "The session's fee budget won't cover a private action", "Run `outis budget`, or wait for it to reset", { needed: formatAmount(access.lastFee, 18, 18), feesLeft: formatAmount(limit.amount > spent ? limit.amount - spent : 0n, 18, 18) });
+      throw new CliError("over_budget", "The session's fee budget won't cover a private action", FEE_BUDGET_NEXT, { needed: formatAmount(access.lastFee, 18, 18), feesLeft: formatAmount(limit.amount > spent ? limit.amount - spent : 0n, 18, 18) });
     }
     const strk = await u256(ctx, STRK.address, "balance_of", [account]);
     if (strk < access.lastFee + (needed.get(STRK.address)?.amount ?? 0n)) {

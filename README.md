@@ -62,6 +62,14 @@ linked to them, on-chain or anywhere else.
    then on the bot signs its own transactions with the session key, and the account checks each
    against the session's limits before it runs.
 
+Since CLI 0.3.0 the user sets the agent up in the wallet before it asks for anything. They add it in
+the wallet, which shows the agent's account address and a message for the bot. The bot runs `outis
+connect` with nothing to ask for, and the user approves that link the same way. The wallet takes a
+bot's link only for an agent added this way. The wallet funds and
+deploys the account but registers no session, so the key can't do anything yet. `outis connect --wait
+--account <address>` finishes once the account is deployed, and the bot can read what it holds. When
+a task needs more, the bot asks for a session as above.
+
 The user can stop an agent at any time, which revokes its sessions, and sweep what its account holds
 back to their own.
 

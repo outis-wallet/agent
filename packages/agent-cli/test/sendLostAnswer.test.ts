@@ -1,0 +1,216 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { RpcError, STRK, TransactionRevertedError, selector, toHex } from "@outis-wallet/agent/core";
+import { sessionHash, type Session } from "@outis-wallet/agent";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+// Only a refusal means "not sent". A send's answer can be lost in three places: as the transaction is
+// submitted, while its result is waited for, and after its receipt. The answer may be lost as an error
+// of the node's own kind: an HTTP 502 or 429 from its gateway, or a body that can't be read, which the
+// library hands over as an RpcError. Until 2026-12-08 the CLI took every RpcError for the contract's
+// refusal, said "reverted", kept nothing, and the next run built a second payment (found by the
+// optimizer of the orap of 2026-12-08; pentest-send-lost-answer.test.ts only lost the answer as a
+// plain Error).
+
+const { send } = await import("../src/commands/act.ts");
+const store = await import("../src/store.ts");
+
+const CHAIN_ID = 0x534e5f5345504f4c4941n;
+const NOW = 1_800_000_000n;
+const ACCOUNT = 0xa11cen;
+const RECIPIENT = 0xbeefn;
+const ONE = 10n ** 18n;
+const GATEWAY_DOWN = () => new RpcError(502, "RPC endpoint answered HTTP 502", "<html>Bad Gateway</html>", "starknet_addInvokeTransaction");
+const UNREADABLE = () => new RpcError(-1, "The RPC endpoint answered with neither a result nor an error", "", "starknet_addInvokeTransaction");
+
+const estimate = {
+  l1_gas_consumed: "0x0", l1_gas_price: "0x1",
+  l2_gas_consumed: "0x1000", l2_gas_price: "0x10",
+  l1_data_gas_consumed: "0x10", l1_data_gas_price: "0x1",
+  overall_fee: "0x10010", unit: "FRI",
+};
+const receipt = { transaction_hash: "0xabc1", execution_status: "SUCCEEDED", finality_status: "ACCEPTED_ON_L2", actual_fee: { amount: "0x10", unit: "FRI" } };
+
+let home: string;
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), "outis-cli-lost-"));
+  process.env.OUTIS_AGENT_HOME = home;
+});
+afterEach(async () => {
+  delete process.env.OUTIS_AGENT_HOME;
+  await rm(home, { recursive: true, force: true });
+});
+
+/** A bot with a session that may transfer STRK, and a node whose answers each test changes. */
+async function setUp() {
+  const key = await store.ensureKey("sepolia");
+  const session: Session = {
+    expiresAt: NOW + 7n * 86400n,
+    allowedMethods: [{ contract: STRK.address, selector: selector("transfer") }],
+    allowedMessages: [],
+    spendingLimits: [{ token: STRK.address, amount: 10n * ONE, period: 0n }],
+    feeLimit: { amount: 10n * ONE, period: 0n },
+    metadata: "test",
+    sessionKey: key.guid,
+    pool: 0n,
+  };
+  await store.saveAccount("sepolia", ACCOUNT);
+  await store.saveSessions("sepolia", [{ account: ACCOUNT, hash: sessionHash(session, CHAIN_ID, ACCOUNT), session, block: 10 }]);
+  const node = {
+    /** Every transaction the node was handed. */
+    sent: [] as Record<string, unknown>[],
+    /** What submitting throws, after the node was handed the transaction. */
+    submitFails: undefined as (() => Error) | undefined,
+    /** What waiting for the result throws. */
+    waitFails: undefined as (() => Error) | undefined,
+    /** What reading the fees spent throws once the receipt is in. */
+    readsFailAfterReceipt: undefined as (() => Error) | undefined,
+    received: false,
+    status: { finality_status: "RECEIVED" } as { finality_status: string } | undefined,
+    results: [] as Record<string, unknown>[],
+  };
+  let nonce = 7n;
+  const rpc = {
+    blockNumber: async () => 1000,
+    async call(_to: bigint, entry: bigint) {
+      if (entry === selector("balance_of")) return [100n * ONE, 0n];
+      if (entry === selector("get_session_fees") && node.received && node.readsFailAfterReceipt) throw node.readsFailAfterReceipt();
+      if (entry === selector("get_session_spending") || entry === selector("get_session_fees")) return [0n, 0n, 0n];
+      return [0n];
+    },
+    nonce: async () => nonce++,
+    estimateFee: async () => estimate,
+    addInvokeTransaction: async (transaction: Record<string, unknown>) => {
+      node.sent.push(transaction);
+      if (node.submitFails) throw node.submitFails();
+      return BigInt(`0xabc${node.sent.length}`);
+    },
+    async waitForTransaction() {
+      if (node.waitFails) throw node.waitFails();
+      node.received = true;
+      return receipt;
+    },
+    receipt: async () => undefined,
+    transactionStatus: async () => node.status,
+  };
+  const ctx = {
+    network: { name: "sepolia", rpcUrl: "http://127.0.0.1:9/", keychainUrl: "https://outis.xyz/agent" },
+    rpc,
+    chainId: async () => CHAIN_ID,
+    now: async () => NOW,
+  } as never;
+  const out = { json: true, result: (value: Record<string, unknown>) => void node.results.push(value), error: () => undefined } as never;
+  const pay = () => send(ctx, out, ["1", "STRK", toHex(RECIPIENT)]);
+  return { node, pay };
+}
+
+describe("a send whose answer is lost as the node's own kind of error", () => {
+  for (const [what, lost] of [["an HTTP 502", GATEWAY_DOWN], ["an answer that can't be read", UNREADABLE]] as const) {
+    it(`may have been sent when submitting ends in ${what}: it is kept, and the next run sends nothing`, async () => {
+      const { node, pay } = await setUp();
+      node.submitFails = lost;
+      await expect(pay()).rejects.toMatchObject({ code: "sent_unconfirmed", message: "The transaction may have been sent, and the answer was lost" });
+      expect(await store.loadUnconfirmed("sepolia")).toBeDefined();
+      node.submitFails = undefined;
+      await expect(pay()).rejects.toMatchObject({ code: "sent_unconfirmed" });
+      expect(node.sent).toHaveLength(1);
+    });
+
+    it(`has no result yet when waiting for it ends in ${what}: it stays kept, and the next run sends nothing`, async () => {
+      const { node, pay } = await setUp();
+      node.waitFails = lost;
+      const refusal = await pay().then(() => undefined, (error: { code: string; message: string; details: { transaction: string } }) => error);
+      expect(refusal).toMatchObject({ code: "sent_unconfirmed", message: "The transaction was sent, and its result isn't known yet" });
+      // Named by the hash the CLI signed, not by the one the node answered with (0xabc1).
+      const kept = await store.loadUnconfirmed("sepolia");
+      expect(refusal!.details.transaction).toBe(toHex(kept!.hash));
+      expect(kept!.hash).not.toBe(0xabc1n);
+      node.waitFails = undefined;
+      await expect(pay()).rejects.toMatchObject({ code: "sent_unconfirmed" });
+      expect(node.sent).toHaveLength(1);
+    });
+  }
+
+  // Neon's review of 2026-12-08, F3. These are JSON-RPC errors, and none says the transaction was refused.
+  for (const [what, code] of [["an internal error", -32603], ["the node's unexpected error", 63], ["a server error", -32000], ["a duplicate transaction", 59]] as const) {
+    it(`may have been sent when submitting ends in ${what}: it is kept, and the next run sends nothing`, async () => {
+      const { node, pay } = await setUp();
+      node.submitFails = () => new RpcError(code, "It went wrong", undefined, "starknet_addInvokeTransaction");
+      await expect(pay()).rejects.toMatchObject({ code: "sent_unconfirmed" });
+      expect(await store.loadUnconfirmed("sepolia")).toBeDefined();
+      node.submitFails = undefined;
+      await expect(pay()).rejects.toMatchObject({ code: "sent_unconfirmed" });
+      expect(node.sent).toHaveLength(1);
+    });
+  }
+
+  it("is kept before it goes out, so a run cut short while sending still knows of it", async () => {
+    const { node, pay } = await setUp();
+    let keptWhileSending: unknown;
+    node.submitFails = () => new RpcError(55, "Account validation failed", "session/spending-limit", "starknet_addInvokeTransaction");
+    const sending = node.sent.push.bind(node.sent);
+    node.sent.push = (...items) => {
+      // Read as the node is handed the transaction: synchronously, from what the file held just before.
+      keptWhileSending = store.loadUnconfirmed("sepolia");
+      return sending(...items);
+    };
+    await expect(pay()).rejects.toMatchObject({ code: "over_budget" });
+    expect(await keptWhileSending).toBeDefined();
+    // Refused by the node itself: nothing of it is on its way, and the record goes.
+    expect(await store.loadUnconfirmed("sepolia")).toBeUndefined();
+  });
+
+  it("was not sent when the node itself refuses it: nothing is kept, and the refusal is said", async () => {
+    const { node, pay } = await setUp();
+    node.submitFails = () => new RpcError(55, "Account validation failed", "session/spending-limit", "starknet_addInvokeTransaction");
+    await expect(pay()).rejects.toMatchObject({ code: "over_budget" });
+    expect(await store.loadUnconfirmed("sepolia")).toBeUndefined();
+    // Nothing of it is on its way, so the next run sends.
+    node.submitFails = undefined;
+    await pay();
+    expect(node.sent).toHaveLength(2);
+  });
+
+  it("has a result when it reverted: nothing is kept, and the next run sends", async () => {
+    const { node, pay } = await setUp();
+    node.waitFails = () => new TransactionRevertedError({ ...receipt, execution_status: "REVERTED", revert_reason: "session/spending-limit" } as never);
+    await expect(pay()).rejects.toMatchObject({ code: "over_budget" });
+    expect(await store.loadUnconfirmed("sepolia")).toBeUndefined();
+    node.waitFails = undefined;
+    await pay();
+    expect(node.sent).toHaveLength(2);
+  });
+
+  it("went through once its receipt is in, whatever is read after: it is reported as sent, never as reverted", async () => {
+    const { node, pay } = await setUp();
+    node.readsFailAfterReceipt = GATEWAY_DOWN;
+    await pay();
+    expect(node.results).toEqual([expect.objectContaining({ feesLeft: null })]);
+    expect(node.results[0]!.transaction).not.toBe("0xabc1");
+    expect(await store.loadUnconfirmed("sepolia")).toBeUndefined();
+  });
+
+  // The pentest of 2026-12-08, CLI F1. Two commands started together both found nothing unconfirmed,
+  // and the second went out at the next nonce: one payment made twice.
+  it("is one at a time: a second command started while the first is sending is refused, and sends nothing", async () => {
+    const { node, pay } = await setUp();
+    const [first, second] = await Promise.allSettled([pay(), pay()]);
+    expect([first.status, second.status].sort()).toEqual(["fulfilled", "rejected"]);
+    expect((first.status === "rejected" ? first.reason : (second as PromiseRejectedResult).reason).code).toBe("busy");
+    expect(node.sent).toHaveLength(1);
+    // Once the first is done the lock is gone, and the next command sends.
+    await pay();
+    expect(node.sent).toHaveLength(2);
+  });
+
+  it("takes over a lock left by a command that ended without releasing it", async () => {
+    const { node, pay } = await setUp();
+    const { writeFile, mkdir } = await import("node:fs/promises");
+    await mkdir(join(home, "sepolia"), { recursive: true });
+    // A process id that isn't running: the largest a Linux kernel gives out is below this.
+    await writeFile(join(home, "sepolia", "sending.lock"), JSON.stringify({ pid: 4_194_305, at: Date.now() }));
+    await pay();
+    expect(node.sent).toHaveLength(1);
+  });
+});

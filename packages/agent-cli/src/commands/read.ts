@@ -12,9 +12,9 @@ import {
   type Token,
 } from "@outis-wallet/agent/core";
 import type { Context } from "../context.ts";
-import { requireSession } from "../context.ts";
+import { requireAccount, requireSession } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
-import { loadKey, loadRequest, loadSessions } from "../store.ts";
+import { currentSession, loadAccount, loadKey, loadRequest, loadSessions, newestAccount } from "../store.ts";
 import { fingerprint } from "./connect.ts";
 
 // Commands that only read: what the agent has, and what it may still spend.
@@ -24,6 +24,7 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
   const key = await loadKey(name);
   const request = await loadRequest(name);
   const sessions = await loadSessions(name);
+  const account = (await loadAccount(name)) ?? newestAccount(sessions);
   const now = await ctx.now();
   const listed = sessions.map((s) => ({
     account: toHex(s.account),
@@ -38,13 +39,16 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
       network: name,
       rpc: ctx.network.rpcUrl,
       key: key ? { guid: toHex(key.guid), fingerprint: fingerprint(key.guid) } : null,
+      account: account === undefined ? null : toHex(account),
       pendingRequest: request ? { fromBlock: request.fromBlock } : null,
       sessions: listed,
     },
     [
       `network  ${name} (${ctx.network.rpcUrl})`,
       `key      ${key ? fingerprint(key.guid) : "none yet: run `outis connect`"}`,
+      ...(account !== undefined ? [`account  ${toHex(account)}`] : []),
       ...(request && listed.length === 0 ? ["waiting  for the user to approve: `outis connect --wait`"] : []),
+      ...(account !== undefined && !request && listed.length === 0 ? ["session  none: no permissions yet. Run `outis connect` with what a task needs"] : []),
       ...listed.map((s) => `session  ${s.session} on ${s.account}, ${s.expired ? "expired" : `expires ${new Date(s.expiresAt * 1000).toISOString()}`}${s.pool ? `, signs in the pool ${s.pool}` : ""}`),
     ],
   );
@@ -56,10 +60,17 @@ export async function tokensOf(ctx: Context, addresses: bigint[]): Promise<Token
 }
 
 export async function balance(ctx: Context, out: Printer, tokenArgs: string[]): Promise<void> {
-  const { account, session } = await requireSession(ctx);
-  const addresses = tokenArgs.length
-    ? await Promise.all(tokenArgs.map((arg) => resolveToken(ctx, arg).then((t) => t.address)))
-    : [STRK.address, ...session.spendingLimits.map((l) => l.token)];
+  const account = await requireAccount(ctx);
+  let addresses: bigint[];
+  if (tokenArgs.length) {
+    addresses = await Promise.all(tokenArgs.map((arg) => resolveToken(ctx, arg).then((t) => t.address)));
+  } else {
+    // STRK, and the tokens the session in use has a budget in, if it has one. With no session kept on
+    // the account, none can be in use, so the node isn't asked for the time.
+    const sessions = (await loadSessions(ctx.network.name)).filter((s) => s.account === account);
+    const session = sessions.length ? currentSession(sessions, await ctx.now()) : undefined;
+    addresses = [STRK.address, ...(session?.session.spendingLimits.map((l) => l.token) ?? [])];
+  }
   const tokens = await tokensOf(ctx, addresses);
   const balances = await Promise.all(tokens.map(async (token) => ({ token, amount: await balanceOf(ctx.rpc, token, account) })));
   out.result(

@@ -190,7 +190,9 @@ describe("a private action that is what was asked", () => {
     expect(sdk.signatures).toBe(1);
     expect(sent).toHaveLength(1);
     expect(sent[0]!.proof_facts).toHaveLength(9);
-    expect(results[0]!.transaction).toBe("0xabc");
+    // The hash the CLI signed, not the one the node answered with (0xabc), since 2026-12-08.
+    expect(results[0]!.transaction).toMatch(/^0x[0-9a-f]+$/);
+    expect(results[0]!.transaction).not.toBe("0xabc");
   });
 
   it("is a send, and a withdrawal to the account itself by default", async () => {
@@ -468,7 +470,7 @@ describe("the prover the viewing key is sent to", () => {
 // on the chain's word (the review of 2026-11-20, both the library's reviewer and DeepSeek).
 describe("a session for the bot's key on an account that isn't the user's", () => {
   const STRANGER = 0x57a6e7n;
-  const AGENT_CLASS = 0x06fe9051635c9f235bef008f6fcd6b14d2efd5c78cf163af39b4e2e4a4505e24n;
+  const AGENT_CLASS = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;
 
   async function paired() {
     const made = await setUp();
@@ -510,7 +512,9 @@ describe("a session for the bot's key on an account that isn't the user's", () =
     expect((await store.loadSessions("sepolia")).map((s) => [s.account, s.session.pool])).toEqual([[ACCOUNT, POOL]]);
   });
 
-  it("is refused later too, when it turns up beside the account already in use", async () => {
+  // Since 0.3.0 the account the user named is kept, so a stranger's registration found later is left
+  // out as one on any other account is: not taken, and the request still waits for the bot's own.
+  it("is left out later too, when it turns up beside the account already in use", async () => {
     const { ctx } = await paired();
     await sync(ctx, toHex(ACCOUNT));
     const [mine] = await store.loadSessions("sepolia");
@@ -518,11 +522,8 @@ describe("a session for the bot's key on an account that isn't the user's", () =
     (ctx as unknown as { rpc: Record<string, unknown> }).rpc.request = async () => ({
       events: [{ from_address: toHex(STRANGER), keys: [toHex(selector("SessionRegistered")), toHex(mine!.session.sessionKey)], data: [sessionHash(mine!.session, CHAIN_ID, STRANGER), ...registerSessionCall(STRANGER, mine!.session).calldata].map(toHex), transaction_hash: "0x2", block_number: 9 }],
     });
-    const refusal = await sync(ctx).then(
-      () => undefined,
-      (error: unknown) => error as Refusal,
-    );
-    expect(refusal?.code).toBe("ambiguous_account");
+    expect(await sync(ctx)).toEqual([]);
     expect((await store.loadSessions("sepolia")).map((s) => s.account)).toEqual([ACCOUNT]);
+    expect(await store.loadRequest("sepolia")).toBeDefined();
   });
 });

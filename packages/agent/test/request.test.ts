@@ -46,6 +46,21 @@ function request(): AgentRequest {
 
 const fragmentOf = (value: unknown) => `#agent=${base64UrlEncode(utf8(JSON.stringify(value)))}`;
 
+/** STRK's address on Starknet, as toHex writes it. */
+const STRK = toHex(0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938dn);
+
+/** A small seeded random generator (mulberry32), so a failing run can be found again from its seed. */
+function seeded(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 describe("agent request", () => {
   it("reads back what the link carries", () => {
     const link = new URL(agentRequestLink("https://key.outis.xyz/", request()));
@@ -93,6 +108,80 @@ describe("agent request", () => {
     const { StarknetDomain: _, ...own } = types;
     const decoy = { ...request(), messages: [{ domain: game.domain, primaryType: "Game", types: own, ...claimed }] };
     expect(() => readAgentRequest(fragmentOf(decoy))).toThrow(/can't hash/);
+  });
+
+  it("reads back the limits the agent proposes, and a request without them has none", () => {
+    const limits = { spending: [{ token: STRK, amount: "10000000000000000000" }], fees: "2000000000000000000", days: 1 };
+    expect(readAgentRequest(fragmentOf({ ...request(), limits }))).toEqual({ ...request(), limits });
+    expect(readAgentRequest(fragmentOf(request()))).not.toHaveProperty("limits");
+  });
+
+  it("refuses limits it can't take as they are", () => {
+    const good = { spending: [{ token: STRK, amount: "10" }], fees: "2", days: 7 };
+    const bad: [string, unknown][] = [
+      ["not an object", "10 STRK"],
+      ["no spending list", { ...good, spending: undefined }],
+      ["a token that isn't an address", { ...good, spending: [{ token: "STRK", amount: "10" }] }],
+      ["a negative amount", { ...good, spending: [{ token: STRK, amount: "-1" }] }],
+      ["an amount with a leading zero", { ...good, spending: [{ token: STRK, amount: "010" }] }],
+      ["an amount as a number", { ...good, spending: [{ token: STRK, amount: 10 }] }],
+      ["an amount over 128 bits", { ...good, spending: [{ token: STRK, amount: (1n << 128n).toString() }] }],
+
+      ["too many tokens", { ...good, spending: Array.from({ length: 9 }, (_, i) => ({ token: toHex(BigInt(i + 1)), amount: "1" })) }],
+      ["a fee budget as a number", { ...good, fees: 2 }],
+      ["a session length the keychain doesn't offer", { ...good, days: 365 }],
+    ];
+    for (const [why, limits] of bad) expect(() => readAgentRequest(fragmentOf({ ...request(), limits })), why).toThrow(/limit|fee|length|token/);
+  });
+
+  it("refuses a token limited twice, though written two ways", () => {
+    const limits = { spending: [{ token: STRK, amount: "1" }, { token: STRK.replace("0x", "0x0"), amount: "2" }], fees: "2", days: 7 };
+    expect(STRK.replace("0x", "0x0")).not.toBe(STRK);
+    expect(() => readAgentRequest(fragmentOf({ ...request(), limits }))).toThrow(/twice/);
+  });
+
+  it("refuses limits for a request that asks for nothing, which only connects the bot", () => {
+    const limits = { spending: [], fees: "1", days: 1 };
+    expect(() => readAgentRequest(fragmentOf({ ...request(), asks: [], methods: [], messages: [], limits }))).toThrow(/asks for nothing/);
+  });
+
+  it("gives back only the limits' own fields, written from what was checked", () => {
+    const limits = { spending: [{ token: "0x04718F5A0FC34CC1AF16A1CDEE98FFB20C31F5CD61D6AB07201858F4287C938D", amount: "5", note: "x" }], period: 86_400, fees: "0", days: 30, extra: true };
+    // A period from an earlier CLI, or any other field, doesn't come through. The limits are totals.
+    expect(readAgentRequest(fragmentOf({ ...request(), limits }))?.limits).toEqual({ spending: [{ token: STRK, amount: "5" }], fees: "0", days: 30 });
+  });
+
+  // Every well-formed proposal reads back as it was written, and a copy with a few characters of its
+  // JSON changed is either refused or reads as limits that pass the same checks again. A few hundred
+  // runs with the suite, more with AGENT_REQUEST_RUNS=20000.
+  const runs = Number(process.env.AGENT_REQUEST_RUNS ?? 300);
+  it("reads well-formed limits back unchanged, and damaged ones as valid limits or not at all", { timeout: Math.max(5_000, runs * 10) }, () => {
+    const random = seeded(Number(process.env.AGENT_REQUEST_SEED ?? 20261208));
+    const amount = () => (random() < 0.1 ? "0" : String(BigInt(1 + Math.floor(random() * 1e9)) * 10n ** BigInt(Math.floor(random() * 20))));
+    for (let run = 0; run < runs; run++) {
+      const tokens = [...new Set(Array.from({ length: Math.floor(random() * 4) }, () => toHex(BigInt(1 + Math.floor(random() * 6)))))];
+      const limits = {
+        spending: tokens.map((token) => ({ token, amount: amount() })),
+        fees: amount(),
+        days: [1, 7, 30][Math.floor(random() * 3)]!,
+      };
+      expect(readAgentRequest(fragmentOf({ ...request(), limits }))?.limits).toEqual(limits);
+      const json = JSON.stringify({ ...request(), limits });
+      const at = json.indexOf('"limits"');
+      const chars = [...json];
+      for (let change = 0; change < 1 + Math.floor(random() * 3); change++) {
+        const i = at + Math.floor(random() * (json.length - at));
+        chars[i] = '0123456789x",:{}[]-'[Math.floor(random() * 19)]!;
+      }
+      let read: AgentRequest | undefined;
+      try {
+        read = readAgentRequest(`#agent=${base64UrlEncode(utf8(chars.join("")))}`);
+      } catch {
+        continue;
+      }
+      // Read back, it must pass the checks again and read the same.
+      if (read?.limits) expect(readAgentRequest(fragmentOf(read))?.limits).toEqual(read.limits);
+    }
   });
 
   it("shows the key as eight hex digits", () => {
