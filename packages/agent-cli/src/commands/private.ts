@@ -5,6 +5,7 @@ import { PrivacyPoolABI } from "@starkware-libs/starknet-privacy-sdk/abi";
 import { ContractDiscoveryProvider } from "@starkware-libs/starknet-privacy-sdk/discovery";
 import { Contract, RpcProvider } from "starknet";
 import { type Context, ownSessions } from "../context.ts";
+import { nodeHeaders } from "../nodeOrigin.ts";
 import { CliError, type Printer } from "../output.ts";
 import { PoolCheckError, checkAnswer, checkSigned, type Asked, type Signed } from "../poolCheck.ts";
 import { loadKey, loadPoolAccess, savePoolAccess, type PoolAccess, type StoredSession } from "../store.ts";
@@ -158,7 +159,7 @@ function transfersOf(ctx: Context, stored: StoredSession, chainId: bigint, viewi
   // The SDK prints channel keys and actions when this is set.
   delete process.env.SDK_DEBUG;
   const { account, session } = stored;
-  const node = new RpcProvider({ nodeUrl: ctx.network.rpcUrl });
+  const node = new RpcProvider({ nodeUrl: ctx.network.rpcUrl, headers: nodeHeaders(ctx.network) });
   const contract = new Contract({ abi: PrivacyPoolABI, address: toHex(session.pool), providerOrAccount: node }).typedv2(PrivacyPoolABI);
   return createPrivateTransfers({
     account: { address: toHex(account), signer },

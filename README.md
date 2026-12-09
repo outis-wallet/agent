@@ -13,7 +13,8 @@ accounts.
 | [`packages/typed-data`](packages/typed-data) | `@outis-wallet/typed-data` | SNIP-12 hashing by the crate below, in WebAssembly |
 | [`crates/typed-data`](crates/typed-data) | `outis-typed-data` (Rust) | SNIP-12 typed data hashed exactly as starknet.js hashes it, refusing what it would read two ways |
 
-Sepolia only for now. Agent accounts are new and unaudited: keep what you put in them small.
+Sepolia and mainnet, once the user has turned AI agents on in their wallet (Settings → Experimental).
+Agent accounts are new and unaudited: keep what you put in them small.
 
 ## The agent never holds a private key to an account
 

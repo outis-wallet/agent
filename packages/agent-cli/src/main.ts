@@ -6,6 +6,7 @@ import { privateCommand } from "./commands/private.ts";
 import { balance, budget, status } from "./commands/read.ts";
 import { sign } from "./commands/sign.ts";
 import { context } from "./context.ts";
+import { withNodeOrigin } from "./nodeOrigin.ts";
 import { CliError, printer } from "./output.ts";
 
 const HELP = `outis: an Outis agent account, driven by a session the user approved.
@@ -99,6 +100,8 @@ async function main(argv: string[]): Promise<number> {
     // (tsx), the package's own build.
     await loadTypedDataFromFile(typeof OUTIS_TYPED_DATA === "string" ? new URL(OUTIS_TYPED_DATA, import.meta.url) : undefined);
     const ctx = context(values.network);
+    // Outis's node is told the wallet's origin, which it asks for (nodeOrigin.ts).
+    globalThis.fetch = withNodeOrigin(globalThis.fetch, ctx.network);
     switch (command) {
       case "connect":
         await connect(ctx, out, {

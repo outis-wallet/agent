@@ -38,7 +38,8 @@ outis send 1 STRK 0x… --json  # a transfer within the budget
 
 `outis --help` lists every command. [SKILL.md](SKILL.md) teaches an agent to use it.
 
-Sepolia only for now. Agent accounts are new and unaudited: keep what you put in them small.
+Sepolia and mainnet, once the user has turned AI agents on in their wallet (Settings → Experimental).
+Agent accounts are new and unaudited: keep what you put in them small.
 
 Requires Node.js 22 or later.
 
@@ -48,3 +49,7 @@ Requires Node.js 22 or later.
 wallet's message to the bot names the network in its commands. A command without the flag uses the one
 network the bot has an account on. `OUTIS_NETWORK` sets it too, and `OUTIS_RPC_URL` gives another node
 of the same network.
+
+Outis's own nodes answer the wallet only, which they tell by the origin a request names. The CLI names
+that origin (`https://key.outis.xyz`) to Outis's node, since 0.3.2. A node you name in `OUTIS_RPC_URL`
+is never sent it.

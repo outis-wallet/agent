@@ -30,15 +30,24 @@ export type Network = {
    * its Sepolia ones. None for a devnet, whose chain is its own.
    */
   chainId?: bigint;
+  /**
+   * The origin the CLI names in its requests to the node, where the node is Outis's own. It is the
+   * wallet's origin, which Outis's nodes ask for (nodeOrigin.ts). A devnet has none, and a node the bot
+   * names in OUTIS_RPC_URL is told nothing of Outis.
+   */
+  rpcOrigin?: string;
 };
 
+/** The wallet's origin, which Outis's nodes take requests from. */
+const WALLET_ORIGIN = "https://key.outis.xyz";
+
 const NETWORKS: Record<string, Network> = {
-  // Outis's node answers requests that name no origin on Sepolia.
-  sepolia: { name: "sepolia", rpcUrl: "https://rpc.outis.xyz/sepolia/rpc/v0_10", keychainUrl: "https://outis.xyz/agent", shortenerUrl: "https://outis.xyz/api/shorten", chainId: SN_SEPOLIA },
+  // Outis's Sepolia node also answers requests that name no origin, as the CLI's were before 0.3.2.
+  sepolia: { name: "sepolia", rpcUrl: "https://rpc.outis.xyz/sepolia/rpc/v0_10", keychainUrl: "https://outis.xyz/agent", shortenerUrl: "https://outis.xyz/api/shorten", chainId: SN_SEPOLIA, rpcOrigin: WALLET_ORIGIN },
   // Starknet mainnet (since 0.3.2; user, 2026-12-08: "we do need mainnet"). A wallet on mainnet tells
   // its bot to name it (`--network mainnet`), and the bot's key, account and sessions there are kept
-  // apart from its Sepolia ones.
-  mainnet: { name: "mainnet", rpcUrl: "https://rpc.outis.xyz/mainnet/rpc/v0_10", keychainUrl: "https://outis.xyz/agent", shortenerUrl: "https://outis.xyz/api/shorten", chainId: SN_MAIN },
+  // apart from its Sepolia ones. Outis's mainnet node answers only requests that name the wallet's origin.
+  mainnet: { name: "mainnet", rpcUrl: "https://rpc.outis.xyz/mainnet/rpc/v0_10", keychainUrl: "https://outis.xyz/agent", shortenerUrl: "https://outis.xyz/api/shorten", chainId: SN_MAIN, rpcOrigin: WALLET_ORIGIN },
   devnet: { name: "devnet", rpcUrl: "http://127.0.0.1:5050/rpc", keychainUrl: "http://localhost:5173" },
 };
 
@@ -59,9 +68,12 @@ function rememberedNetwork(): string | undefined {
 export function network(name = process.env.OUTIS_NETWORK ?? rememberedNetwork() ?? DEFAULT_NETWORK): Network {
   const known = NETWORKS[name];
   if (!known) throw new Error(`Unknown network "${name}": use ${Object.keys(NETWORKS).join(" or ")}`);
+  const rpcUrl = process.env.OUTIS_RPC_URL ?? known.rpcUrl;
   return {
     ...known,
-    rpcUrl: process.env.OUTIS_RPC_URL ?? known.rpcUrl,
+    rpcUrl,
+    // Outis's origin goes to Outis's node only, never to one the bot names.
+    rpcOrigin: rpcUrl === known.rpcUrl ? known.rpcOrigin : undefined,
     keychainUrl: process.env.OUTIS_KEYCHAIN_URL ?? known.keychainUrl,
     // Set to nothing, no short link is asked for.
     shortenerUrl: process.env.OUTIS_SHORTENER_URL === undefined ? known.shortenerUrl : process.env.OUTIS_SHORTENER_URL || undefined,
