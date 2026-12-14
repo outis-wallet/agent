@@ -58,7 +58,7 @@ it("a replacement refused for its nonce doesn't let the next run pay a second ti
   const rpc = {
     receipt: async () => undefined,
     transactionStatus: async () => undefined,
-    call: async (_to: bigint, entry: bigint) => (entry === selector("balance_of") ? [100n * ONE, 0n] : [0n, 0n, 0n]),
+    call: async (_to: bigint, entry: bigint) => (entry === selector("is_session_registered") ? [1n] : entry === selector("balance_of") ? [100n * ONE, 0n] : [0n, 0n, 0n]),
     nonce: async () => accountNonce,
     estimateFee: async () => estimate,
     addInvokeTransaction: async (tx: { nonce: string }) => {

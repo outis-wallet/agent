@@ -51,7 +51,7 @@ async function setUp(accountNonce: bigint) {
   const rpc = {
     receipt: async () => undefined,
     transactionStatus: async () => undefined,
-    call: async (_to: bigint, entry: bigint) => entry === selector("balance_of") ? [100n * ONE, 0n] : [0n, 0n, 0n],
+    call: async (_to: bigint, entry: bigint) => entry === selector("is_session_registered") ? [1n] : entry === selector("balance_of") ? [100n * ONE, 0n] : [0n, 0n, 0n],
     // What the node says the account's next nonce is. A hostile node may say anything.
     nonce: async () => accountNonce,
     estimateFee: async () => estimate,

@@ -1,7 +1,8 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { selector } from "@outis-wallet/agent/core";
+import { SN_MAIN, selector } from "@outis-wallet/agent/core";
+import { parseApproval } from "../src/commands/approval.ts";
 import { AGENT_ACCOUNT_CLASS_HASH, readAgentRequest, type RegisteredSession, type Session } from "@outis-wallet/agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -34,6 +35,8 @@ function setUp(node: { balances?: Map<bigint, bigint> } = {}) {
     blockNumber: async () => 1000,
     classHashAt: async (address: bigint) => classes.get(address),
     async call(_to: bigint, entry: bigint, calldata: bigint[]) {
+      if (entry === selector("is_session_registered")) return [1n];
+      if (entry === selector("is_session_revoked")) return [0n];
       if (entry === selector("balance_of")) {
         balanceReads.push(calldata[0]!);
         return [node.balances?.get(calldata[0]!) ?? 0n, 0n];
@@ -432,5 +435,36 @@ describe("a bot's account is the one its sessions are on, for reading and for sp
   it("says it isn't connected, not that it lacks permissions, where it has no account at all", async () => {
     const { ctx, out } = setUp();
     for (const refused of [budget(ctx, out), send(ctx, out, ["1", "STRK", "0x123"])]) expect((await refusalOf(refused)).code).toBe("not_connected");
+  });
+});
+
+describe("exact approval requests", () => {
+  const action = "STRK:0x123:buy:1:0,0xabc,u256:2";
+  it("uses the same arguments and units at review and execution, and waits for a session", async () => {
+    const { ctx, out, results } = setUp();
+    await connect(ctx, out, options({ approvals: [action], limits: ["1:STRK"] }));
+    const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
+    expect(asked.v).toBe(2);
+    expect(asked.approvals).toEqual([parseApproval(CHAIN_ID, action).policy]);
+    expect(asked.approvals![0]!.calldata).toEqual(["0x0", "0xabc", "0x2", "0x0"]);
+    expect(asked.methods).toEqual([]);
+    expect((await refusalOf(connect(ctx, out, once({ approvals: [action + "0"], limits: ["1:STRK"] })))).code).toBe("usage");
+  });
+  it("requires the proposed limit and refuses a raw method for the same action", async () => {
+    const { ctx, out } = setUp();
+    for (const more of [{}, { limits: ["0.5:STRK"] }, { limits: ["1:STRK"], methods: ["0x123:buy"] }]) {
+      await expect(connect(ctx, out, options({ approvals: [action], ...more }))).rejects.toMatchObject({ code: "usage" });
+    }
+  });
+  it("allows the mainnet ticket only for its bounded call", async () => {
+    const { ctx, out, results } = setUp();
+    const main = Object.assign(ctx, { chainId: async () => SN_MAIN });
+    const text = "DTICKET:0x123:new_game:1:0,0xabc,0";
+    await expect(connect(main, out, options({ asks: ["send"], limits: ["1:DTICKET"] }))).rejects.toMatchObject({ code: "usage" });
+    await connect(main, out, options({ approvals: [text], limits: ["1:DTICKET"] }));
+    const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
+    expect(asked.approvals![0]!.amount).toBe(ONE.toString());
+    expect(() => parseApproval(CHAIN_ID, text)).toThrow();
+    expect(() => parseApproval(SN_MAIN, "DTICKET:0x123:approve:1")).toThrow();
   });
 });

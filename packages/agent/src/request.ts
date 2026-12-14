@@ -1,3 +1,4 @@
+import { approvalTokens, checkedApprovals, type RequestedApproval } from "./approval.ts";
 import { ETH, SN_SEPOLIA, STRK, USDC, USDC_SEPOLIA, base64UrlDecode, base64UrlEncode, selector, signerGuid, toHex, utf8, type Token } from "./core/index.ts";
 import { structHash, typeHash } from "@outis-wallet/typed-data";
 import type { TypedData } from "starknet";
@@ -25,9 +26,7 @@ export type RequestedMessage = {
 export const SESSION_DAYS = [1, 7, 30] as const;
 
 /**
- * The tokens a session's spending can be given a budget in, on a network: the ones the keychain's
- * approval has a budget for. The keychain refuses a link that proposes a budget in any other token, so
- * the CLI refuses such a flag before it prints a link (found by the differential test of 2026-12-08).
+ * Standard budget tokens. Extra tokens in approvalTokens are only offered for scoped actions.
  */
 export function limitTokens(chainId: bigint): Token[] {
   return [STRK, ETH, chainId === SN_SEPOLIA ? USDC_SEPOLIA : USDC];
@@ -49,7 +48,9 @@ export type RequestedLimits = {
 };
 
 export type AgentRequest = {
-  v: 1;
+  v: 1 | 2;
+  /** Only v2 carries bounded approvals. Older wallets must refuse the entire request. */
+  approvals?: RequestedApproval[];
   chainId: string;
   /** The session key's public key and GUID. */
   pubkey: string;
@@ -138,7 +139,7 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
     throw new InvalidAgentRequestError("it can't be read");
   }
   const r = raw as Partial<AgentRequest>;
-  if (r.v !== 1) throw new InvalidAgentRequestError("unknown version");
+  if (r.v !== 1 && r.v !== 2) throw new InvalidAgentRequestError("unknown version");
   if (!isHex(r.chainId) || !isHex(r.pubkey) || !isHex(r.guid)) throw new InvalidAgentRequestError("missing key or chain");
   if (signerGuid({ pubkey: BigInt(r.pubkey) }) !== BigInt(r.guid)) throw new InvalidAgentRequestError("the key's GUID doesn't match the key");
   if (typeof r.metadata !== "string" || r.metadata.length > 1000) throw new InvalidAgentRequestError("bad metadata");
@@ -146,7 +147,7 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
   if (!Array.isArray(r.asks) || !r.asks.every((a) => typeof a === "string")) throw new InvalidAgentRequestError("bad actions");
   if (!Array.isArray(r.methods) || !Array.isArray(r.messages)) throw new InvalidAgentRequestError("missing methods or messages");
   for (const m of r.methods) {
-    if (!isHex(m.contract) || typeof m.entrypoint !== "string" || !ENTRYPOINT.test(m.entrypoint)) throw new InvalidAgentRequestError("bad method");
+    if (!isHex(m.contract) || BigInt(m.contract) === 0n || BigInt(m.contract) >= 1n << 251n || typeof m.entrypoint !== "string" || !ENTRYPOINT.test(m.entrypoint)) throw new InvalidAgentRequestError("bad method");
     if (m.why !== undefined && (typeof m.why !== "string" || m.why.length > MAX_TEXT)) throw new InvalidAgentRequestError("bad reason");
     if (!isHex(m.selector) || BigInt(m.selector) !== selector(m.entrypoint)) throw new InvalidAgentRequestError(`${m.entrypoint}'s selector doesn't match it`);
   }
@@ -169,9 +170,21 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
   }
   // Limits are for a session, so a request that only connects the bot proposes none.
   const limits = r.limits === undefined ? undefined : readLimits(r.limits);
-  if (limits && r.asks.length === 0 && r.methods.length === 0 && r.messages.length === 0) throw new InvalidAgentRequestError("limits for a request that asks for nothing");
+  let approvals: RequestedApproval[] | undefined;
+  if (r.v === 2) {
+    const chainId = BigInt(r.chainId);
+    try {
+      approvals = checkedApprovals(r.approvals, [...limitTokens(chainId), ...approvalTokens(chainId)], limits?.spending ?? [], r.methods);
+    } catch (error) {
+      throw new InvalidAgentRequestError(error instanceof Error ? error.message : "invalid approvals");
+    }
+  } else if (r.approvals !== undefined) {
+    throw new InvalidAgentRequestError("approvals require a v2 request");
+  }
+  if (!approvals && limits && r.asks.length === 0 && r.methods.length === 0 && r.messages.length === 0) throw new InvalidAgentRequestError("limits for a request that asks for nothing");
   return {
-    v: 1,
+    v: r.v,
+    ...(approvals && { approvals }),
     chainId: r.chainId,
     pubkey: r.pubkey,
     guid: toHex(BigInt(r.guid)),

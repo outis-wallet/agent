@@ -1,7 +1,7 @@
-import { Rpc } from "@outis-wallet/agent/core";
+import { Rpc, selector, toHex } from "@outis-wallet/agent/core";
 import { network, type Network } from "./config.ts";
 import { CliError } from "./output.ts";
-import { agentAccount, currentSession, loadSessions, type StoredSession } from "./store.ts";
+import { agentAccount, newestFirst, loadSessions, type StoredSession } from "./store.ts";
 
 export type Context = {
   network: Network;
@@ -56,19 +56,48 @@ export async function ownSessions(ctx: Context): Promise<StoredSession[]> {
   return (await loadSessions(ctx.network.name)).filter((s) => s.account === account);
 }
 
-/** The session to act in: the newest one on the agent's account that hasn't expired. */
-export async function requireSession(ctx: Context): Promise<StoredSession> {
-  const sessions = await ownSessions(ctx);
-  if (sessions.length === 0) {
-    throw new CliError(
-      "no_session",
-      "No permissions yet",
-      "When a task needs one, run `outis connect` with what it needs (--ask, --method, --message), and send the user the link and the code it prints",
-    );
+/** The newest session by default, or the exact session named for a budget lookup. */
+export async function requireSession(ctx: Context, hash?: bigint): Promise<StoredSession> {
+  if (hash === undefined) {
+    return selectSession(ctx, async (stored) => {
+      await checkRegistration(ctx, stored);
+      return stored;
+    });
   }
-  const current = currentSession(sessions, await ctx.now());
-  if (!current) {
-    throw new CliError("session_expired", "Every session has expired", "Run `outis connect` for a new one");
+  const stored = (await ownSessions(ctx)).find((s) => s.hash === hash);
+  if (!stored) throw new CliError("no_session", `No session ${toHex(hash)} on this account`, "Run `outis status --json`");
+  if (stored.session.expiresAt < await ctx.now()) throw new CliError("session_expired", `Session ${toHex(hash)} has expired`);
+  await checkRegistration(ctx, stored);
+  return stored;
+}
+
+/** Registration is tied to the current owner generation. Revocation is tracked separately. */
+export async function checkRegistration(ctx: Context, stored: StoredSession): Promise<void> {
+  const [registered, revoked] = await Promise.all(["is_session_registered", "is_session_revoked"].map(
+    (name) => ctx.rpc.call(stored.account, selector(name), [stored.hash]),
+  ));
+  if (registered?.[0] !== 1n || revoked?.[0] !== 0n) {
+    throw new CliError("session_expired", `Session ${toHex(stored.hash)} is no longer active`, "Run `outis connect` for a new one");
   }
-  return current;
+}
+
+/** Try complete sessions, newest first. Only policy failures allow another candidate.
+ * The callback must be read-only. Submission and signing happen once, after selection. */
+export async function selectSession<T>(ctx: Context, preflight: (s: StoredSession) => Promise<T>): Promise<T> {
+  const candidates = newestFirst(await ownSessions(ctx));
+  if (!candidates.length) throw new CliError("no_session", "No permissions yet", "Run `outis connect` with --ask, --method, --message or --approval");
+  const now = await ctx.now();
+  let failure: CliError | undefined;
+  for (const candidate of candidates) {
+    if (candidate.session.expiresAt < now) continue;
+    try {
+      return await preflight(candidate);
+    } catch (e) {
+      if (!(e instanceof CliError) || !["method_not_allowed", "session_expired", "over_budget"].includes(e.code)) throw e;
+      // Each preflight checks the method or message first. Keep the most relevant matching failure.
+      const priority = ["method_not_allowed", "session_expired", "over_budget"];
+      if (!failure || priority.indexOf(e.code) > priority.indexOf(failure.code)) failure = e;
+    }
+  }
+  throw failure ?? new CliError("session_expired", "Every session has expired", "Run `outis connect` for a new one");
 }

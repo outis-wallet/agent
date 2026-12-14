@@ -53,3 +53,44 @@ of the same network.
 Outis's own nodes answer the wallet only, which they tell by the origin a request names. The CLI names
 that origin (`https://key.outis.xyz`) to Outis's node, since 0.3.2. A node you name in `OUTIS_RPC_URL`
 is never sent it.
+
+## Bounded approvals
+
+The local 0.4.0-rc.0 CLI requires a compatible keychain and a new agent account on the
+bounded-approval build of 0.6.0. The CLI checks the exact class hash. An existing account on
+the original 0.6.0 class can keep using ordinary sessions. A same-version upgrade is refused.
+After the revised class is declared, set up a separate agent before requesting a bounded call.
+
+Use `--approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]` with the same value on
+`connect` and `execute`. Write the amount in whole-token units. Arguments use the normal
+calldata syntax, including `u256:N`. Verify the spender address, action ABI and recipient
+before requesting the session. For a ticket payment with the player in the second argument,
+the flow on the new agent is
+
+```sh
+action="DTICKET:${SPENDER}:new_game:1:0,${PLAYER},0"
+outis connect --network mainnet --approval "$action" --limit 1:DTICKET --for 1d --json
+# After the owner has reviewed the link and approved it
+outis connect --network mainnet --wait --json
+outis execute --network mainnet --approval "$action" --json
+```
+
+The wallet offers STRK, ETH and USDC plus mainnet DTICKET for scoped calls. The proposal
+must include the lifetime token limit. The owner can edit that limit. The account requires
+an initial zero allowance, sets the exact grant, invokes only the committed spender call
+and clears any remainder. Each success consumes at least the full grant. A grant of one
+and a budget of one therefore allow one success. Raw approvals, NFT operators and mixed
+batches remain unavailable. A changed argument requires a new commitment.
+
+A partial fill may spend less than the grant. The full grant must fit the remaining budget.
+The CLI simulates the debit and checks fee funding separately. The wallet excludes every token
+requested for a bounded call from Send and Swap in that request, even if the owner unticks it.
+
+The CLI tries active sessions newest first, preferring the last registration within a block.
+A single session must cover all calls and the known
+spending and fee requirements. A private operation remains tied to its proof. The CLI never
+retries submission using another session. `status --json` lists method commitments, and
+`budget --session HASH --json` looks up a specific session. Transaction and signing results
+include the selected session hash in JSON. Without a hash, `budget` checks the newest active
+session. Both modes verify live registration and revocation. By default `balance` includes STRK,
+reviewed approval tokens such as mainnet DTICKET, and tokens from all active sessions.

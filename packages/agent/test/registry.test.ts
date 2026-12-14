@@ -1,6 +1,6 @@
 import { Rpc, selector, toHex } from "../src/core/index.ts";
 import { describe, expect, it, vi } from "vitest";
-import { AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata, decodeRegistrationData, findRegisteredSessions, registerSessionCall, serializeSession, sessionHash, type Session } from "../src/index.ts";
+import { AGENT_DEPLOYMENT_CLASSES, agentDeploymentClass, prepareAgentDeploy, submitAgentDeploy, AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata, decodeRegistrationData, findRegisteredSessions, registerSessionCall, serializeSession, sessionHash, type Session } from "../src/index.ts";
 
 const chainId = 0x534e5f5345504f4c4941n;
 const account = 0x123n;
@@ -129,3 +129,29 @@ describe("a registration's data, as the indexer serves it", () => {
   });
 });
 
+
+describe("the two 0.6.0 agent classes", () => {
+  it("keeps the derivation, estimate and submission on the same deployment class", async () => {
+    const owner = { pubkey: 0x1234n };
+    const seen: string[] = [];
+    const rpc = {
+      async estimateFee(tx: Record<string, unknown>) {
+        seen.push(String(tx.class_hash));
+        return { l1_gas_consumed: "0x0", l1_gas_price: "0x1", l2_gas_consumed: "0x1", l2_gas_price: "0x1",
+          l1_data_gas_consumed: "0x0", l1_data_gas_price: "0x1", overall_fee: "0x1", unit: "FRI" as const };
+      },
+      async addDeployAccountTransaction(tx: Record<string, unknown>) { seen.push(String(tx.class_hash)); return 1n; },
+    };
+    const addresses = new Set<bigint>();
+    for (const classHash of AGENT_DEPLOYMENT_CLASSES) {
+      const prepared = await prepareAgentDeploy(rpc, { owner, chainId: 0x534e5f4d41494en, classHash });
+      expect(agentDeploymentClass(owner, prepared.address)).toBe(classHash);
+      if (classHash === AGENT_ACCOUNT_CLASS_HASH) expect(prepared.address).toBe(agentAccountAddress(owner));
+      addresses.add(prepared.address);
+      await submitAgentDeploy(rpc, prepared, { signer: owner, r: 1n, s: 2n });
+      expect(seen.splice(0).map(BigInt)).toEqual([classHash, classHash]);
+    }
+    expect(addresses.size).toBe(2);
+    expect(agentDeploymentClass(owner, 1n)).toBeUndefined();
+  });
+});

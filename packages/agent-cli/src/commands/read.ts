@@ -11,10 +11,11 @@ import {
   tokenInfo,
   type Token,
 } from "@outis-wallet/agent/core";
+import { approvalTokens, limitTokens } from "@outis-wallet/agent";
 import type { Context } from "../context.ts";
-import { requireAccount, requireSession } from "../context.ts";
+import { checkRegistration, ownSessions, requireAccount, requireSession } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
-import { currentSession, loadAccount, loadKey, loadRequest, loadSessions, newestAccount } from "../store.ts";
+import { loadAccount, loadKey, loadRequest, loadSessions, newestAccount } from "../store.ts";
 import { fingerprint } from "./connect.ts";
 
 // Commands that only read: what the agent has, and what it may still spend.
@@ -31,6 +32,7 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
     session: toHex(s.hash),
     expiresAt: Number(s.session.expiresAt),
     expired: s.session.expiresAt < now,
+    methods: s.session.allowedMethods.map((m) => ({ contract: toHex(m.contract), selector: toHex(m.selector) })),
     // The privacy pool the session may sign the account's private actions in, if it names one
     pool: s.session.pool === 0n ? null : toHex(s.session.pool),
   }));
@@ -56,7 +58,9 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
 
 export async function tokensOf(ctx: Context, addresses: bigint[]): Promise<Token[]> {
   const unique = [...new Set(addresses)];
-  return Promise.all(unique.map((address) => tokenInfo(ctx.rpc, address)));
+  const chainId = await ctx.chainId();
+  const known = [...limitTokens(chainId), ...approvalTokens(chainId)];
+  return Promise.all(unique.map((address) => known.find((t) => t.address === address) ?? tokenInfo(ctx.rpc, address)));
 }
 
 export async function balance(ctx: Context, out: Printer, tokenArgs: string[]): Promise<void> {
@@ -65,11 +69,20 @@ export async function balance(ctx: Context, out: Printer, tokenArgs: string[]): 
   if (tokenArgs.length) {
     addresses = await Promise.all(tokenArgs.map((arg) => resolveToken(ctx, arg).then((t) => t.address)));
   } else {
-    // STRK, and the tokens the session in use has a budget in, if it has one. With no session kept on
-    // the account, none can be in use, so the node isn't asked for the time.
-    const sessions = (await loadSessions(ctx.network.name)).filter((s) => s.account === account);
-    const session = sessions.length ? currentSession(sessions, await ctx.now()) : undefined;
-    addresses = [STRK.address, ...(session?.session.spendingLimits.map((l) => l.token) ?? [])];
+    // A ticket can be held before its first session. Include all reviewed approval tokens.
+    addresses = [STRK.address, ...approvalTokens(await ctx.chainId()).map((token) => token.address)];
+    const sessions = await ownSessions(ctx);
+    const now = sessions.length ? await ctx.now() : 0n;
+    for (const stored of sessions) {
+      if (stored.session.expiresAt < now) continue;
+      try {
+        await checkRegistration(ctx, stored);
+      } catch (error) {
+        if (error instanceof CliError && error.code === "session_expired") continue;
+        throw error;
+      }
+      addresses.push(...stored.session.spendingLimits.map((limit) => limit.token));
+    }
   }
   const tokens = await tokensOf(ctx, addresses);
   const balances = await Promise.all(tokens.map(async (token) => ({ token, amount: await balanceOf(ctx.rpc, token, account) })));
@@ -89,9 +102,11 @@ export async function balance(ctx: Context, out: Printer, tokenArgs: string[]): 
 
 /** A token by address, or by symbol among the well-known ones (USDC is Circle's on each network). */
 export async function resolveToken(ctx: Context, arg: string): Promise<Token> {
-  if (/^0x[0-9a-fA-F]+$/.test(arg)) return tokenInfo(ctx.rpc, BigInt(arg));
-  const usdc = (await ctx.chainId()) === SN_SEPOLIA ? USDC_SEPOLIA : USDC;
-  const known = [...NAMED_TOKENS.filter((t) => t.symbol !== "USDC"), usdc];
+  const chainId = await ctx.chainId();
+  const extra = approvalTokens(chainId);
+  if (/^0x[0-9a-fA-F]+$/.test(arg)) return [...limitTokens(chainId), ...extra].find((t) => t.address === BigInt(arg)) ?? tokenInfo(ctx.rpc, BigInt(arg));
+  const usdc = chainId === SN_SEPOLIA ? USDC_SEPOLIA : USDC;
+  const known = [...extra, ...NAMED_TOKENS.filter((t) => t.symbol !== "USDC"), usdc];
   const token = known.find((t) => t.symbol.toLowerCase() === arg.toLowerCase());
   if (!token) throw new CliError("usage", `Unknown token "${arg}"`, "Give the token's address instead");
   return token;
@@ -113,8 +128,9 @@ export function remaining(limit: { amount: bigint; period: bigint }, used: Perio
   return { spent, left, resetsAt };
 }
 
-export async function budget(ctx: Context, out: Printer): Promise<void> {
-  const { account, hash, session } = await requireSession(ctx);
+export async function budget(ctx: Context, out: Printer, requested?: string): Promise<void> {
+  if (requested !== undefined && !/^0x[0-9a-fA-F]{1,64}$/.test(requested)) throw new CliError("usage", "--session takes a session hash");
+  const { account, hash, session } = await requireSession(ctx, requested === undefined ? undefined : BigInt(requested));
   const now = await ctx.now();
   const tokens = await tokensOf(ctx, session.spendingLimits.map((l) => l.token));
   const limits = await Promise.all(
@@ -130,6 +146,8 @@ export async function budget(ctx: Context, out: Printer): Promise<void> {
     {
       account: toHex(account),
       session: toHex(hash),
+      registered: true,
+      revoked: false,
       expiresAt: Number(session.expiresAt),
       // a session's own transactions stop an hour before it expires
       transactionsUntil: Number(session.expiresAt - 3600n),
