@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RpcError, SN_MAIN, ETH, STRK, TransactionRevertedError, selector, toHex } from "@outis-wallet/agent/core";
 import { parseApproval } from "../src/commands/approval.ts";
-import { approvalTokens, BOUNDED_APPROVAL_CLASS_HASH, ORIGINAL_AGENT_CLASS_HASH, sessionHash, type Session } from "@outis-wallet/agent";
+import { approvalTokens, BOUNDED_APPROVAL_CLASS_HASH, sessionHash, type Session } from "@outis-wallet/agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 // Only a refusal means "not sent". A send's answer can be lost in three places: as the transaction is
@@ -72,7 +72,7 @@ async function setUp() {
     estimateFails: undefined as string | undefined,
     revoked: new Set<bigint>(),
     unregistered: new Set<bigint>(),
-    accountClass: ORIGINAL_AGENT_CLASS_HASH,
+    accountClass: BOUNDED_APPROVAL_CLASS_HASH,
     status: { finality_status: "RECEIVED" } as { finality_status: string } | undefined,
     results: [] as Record<string, unknown>[],
   };
@@ -226,9 +226,9 @@ describe("a send whose answer is lost as the node's own kind of error", () => {
   it("takes over a lock left by a command that ended without releasing it", async () => {
     const { node, pay } = await setUp();
     const { writeFile, mkdir } = await import("node:fs/promises");
-    await mkdir(join(home, "sepolia"), { recursive: true });
+    await mkdir(join(home, "v5", "sepolia"), { recursive: true });
     // A process id that isn't running: the largest a Linux kernel gives out is below this.
-    await writeFile(join(home, "sepolia", "sending.lock"), JSON.stringify({ pid: 4_194_305, at: Date.now() }));
+    await writeFile(join(home, "v5", "sepolia", "sending.lock"), JSON.stringify({ pid: 4_194_305, at: Date.now() }));
     await pay();
     expect(node.sent).toHaveLength(1);
   });
@@ -380,12 +380,21 @@ describe("session selection before submission", () => {
     expect(node.results[0]!.session).toBe(toHex(hash));
   });
 
-  it("requires the candidate class and a standalone call matching the complete approved payload", async () => {
+  it("rejects a cached ordinary session on the retired class before reading budgets or sending", async () => {
+    const { node, ctx, out, pay } = await setUp();
+    node.accountClass = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;
+    await expect(budget(ctx, out)).rejects.toThrow(/bounded-approval build/);
+    await expect(pay()).rejects.toThrow(/bounded-approval build/);
+    expect(node.sent).toHaveLength(0);
+  });
+
+  it("requires the current class and a standalone call matching the complete approved payload", async () => {
     const { node, ctx, out, extra } = await setUp();
     const action = "STRK:0x123:buy:1:0,0xabc,0";
     const { call } = parseApproval(CHAIN_ID, action);
     const hash = await extra({ allowedMethods: [{ contract: call.to, selector: call.selector }] });
     const run = (args: string[]) => execute(ctx, out, [], undefined, args);
+    node.accountClass = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;
     await expect(run([action])).rejects.toThrow(/bounded-approval build/);
     node.accountClass = BOUNDED_APPROVAL_CLASS_HASH;
     await expect(run([action, action])).rejects.toMatchObject({ code: "usage" });

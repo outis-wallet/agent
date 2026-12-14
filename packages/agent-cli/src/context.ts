@@ -1,3 +1,4 @@
+import { supportedAgentClass } from "@outis-wallet/agent";
 import { Rpc, selector, toHex } from "@outis-wallet/agent/core";
 import { network, type Network } from "./config.ts";
 import { CliError } from "./output.ts";
@@ -33,13 +34,26 @@ export function context(networkName?: string): Context {
   };
 }
 
+/** Only an account still being deployed can have no class while connect waits. */
+export async function checkAgentClass(ctx: Context, account: bigint, waiting = false): Promise<boolean> {
+  const deployed = await ctx.rpc.classHashAt(account);
+  if (waiting && deployed === undefined) return false;
+  if (!supportedAgentClass(deployed)) {
+    throw new CliError("not_connected", "This account needs the bounded-approval build of Outis 0.6.0.", "Add a new AI agent in Outis and connect to its address");
+  }
+  return true;
+}
+
 /**
  * The agent's account: the one kept in account.json, else the one its newest session is on, ended or
  * not. Reading what it holds needs no session.
  */
 export async function requireAccount(ctx: Context): Promise<bigint> {
   const account = await agentAccount(ctx.network.name);
-  if (account !== undefined) return account;
+  if (account !== undefined) {
+    await checkAgentClass(ctx, account);
+    return account;
+  }
   throw new CliError(
     "not_connected",
     "Not connected to an account yet",

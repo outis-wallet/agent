@@ -3,7 +3,6 @@ import { readFile } from "node:fs/promises";
 import { STRK, parseAmount, selector, toHex } from "@outis-wallet/agent/core";
 import {
   approvalTokens,
-  supportedAgentClass,
   type RequestedApproval,
   InvalidAgentRequestError,
   agentRequestLink,
@@ -19,7 +18,7 @@ import {
 } from "@outis-wallet/agent";
 import { structHash, typeHash } from "@outis-wallet/typed-data";
 import { shortString, type TypedData } from "starknet";
-import type { Context } from "../context.ts";
+import { checkAgentClass, type Context } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
 import { parseApproval } from "./approval.ts";
 import { resolveToken } from "./read.ts";
@@ -190,6 +189,8 @@ export async function connect(
       `Only if the user tells you that their wallet now shows ${toHex(named)} for you, run \`outis sync --account ${toHex(named)}\``,
     );
   }
+  if (pinned !== undefined) await checkAgentClass(ctx, pinned);
+  else if (named !== undefined) await checkAgentClass(ctx, named, true);
   const key = await ensureKey(name);
   /** The request this command's flags make, for the metadata given. Its name is the one the metadata was made with, where it says. */
   const requestWith = (metadata: string): AgentRequest => ({
@@ -282,7 +283,7 @@ export async function connect(
       );
       return;
     }
-    if (connectsOnly && account !== undefined && supportedAgentClass(await ctx.rpc.classHashAt(account))) {
+    if (connectsOnly && account !== undefined && await checkAgentClass(ctx, account, true)) {
       await saveAccount(name, account);
       await clearRequest(name);
       out.result(
@@ -314,13 +315,14 @@ export async function connect(
 export async function sync(ctx: Context, accountArg?: string, { keep = true }: { keep?: boolean } = {}): Promise<StoredSession[]> {
   const name = ctx.network.name;
   const named = accountArg === undefined ? undefined : parseAccount(accountArg);
+  const account = named ?? (await loadAccount(name));
+  if (keep && account !== undefined) await checkAgentClass(ctx, account);
   if (named !== undefined && keep) {
     if (named !== (await loadAccount(name))) await saveAccount(name, named);
     const known = await loadSessions(name);
     const kept = known.filter((k) => k.account === named);
     if (kept.length !== known.length) await saveSessions(name, kept);
   }
-  const account = named ?? (await loadAccount(name));
   const pending = await loadRequest(name);
   const key = await ensureKey(name);
   if (!pending) return [];

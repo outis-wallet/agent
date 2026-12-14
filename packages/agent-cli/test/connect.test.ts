@@ -111,11 +111,13 @@ describe("a link that asks for nothing", () => {
     expect(await store.loadSessions("sepolia")).toEqual([]);
   });
 
-  it("doesn't finish on an account of another class", async () => {
+  it.each([0x1234n, 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n])("rejects an unsupported account before binding it or switching to it", async (other) => {
     const { ctx, out, classes } = setUp();
-    classes.set(ACCOUNT, 0x1234n);
+    classes.set(ACCOUNT, other);
     await connect(ctx, out, options());
-    expect((await refusalOf(connect(ctx, out, once({ account: "0xa11ce" })))).code).toBe("no_session");
+    expect((await refusalOf(connect(ctx, out, once({ account: "0xa11ce" })))).code).toBe("not_connected");
+    await expect(sync(ctx, "0xa11ce")).rejects.toMatchObject({ code: "not_connected" });
+    expect(await store.loadAccount("sepolia")).toBeUndefined();
     expect(await store.loadRequest("sepolia")).toBeDefined();
   });
 
@@ -327,19 +329,21 @@ describe("the short link", () => {
 
 describe("the account, once known", () => {
   it("stays: another --account is refused, and nothing is changed", async () => {
-    const { ctx, out } = setUp();
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await connect(ctx, out, options());
-    const before = await readFile(join(home, "sepolia", "request.json"), "utf8");
+    const before = await readFile(join(home, "v5", "sepolia", "request.json"), "utf8");
     const refusal = await refusalOf(connect(ctx, out, once({ account: "0xb0b" })));
     expect(refusal.code).toBe("account_changed");
     expect(refusal.next).toContain("outis sync --account 0xb0b");
     expect(await store.loadAccount("sepolia")).toBe(ACCOUNT);
-    expect(await readFile(join(home, "sepolia", "request.json"), "utf8")).toBe(before);
+    expect(await readFile(join(home, "v5", "sepolia", "request.json"), "utf8")).toBe(before);
   });
 
   it("filters what sync finds: a session for the key on a stranger's account is ignored", async () => {
-    const { ctx, out } = setUp();
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await connect(ctx, out, options({ asks: ["send"] }));
     registry.found = [await registration(OTHER, 1001)];
@@ -351,9 +355,11 @@ describe("the account, once known", () => {
   });
 
   it("changes with sync --account, on the user's word, which drops sessions kept on the old one", async () => {
-    const { ctx } = setUp();
+    const { ctx, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await store.saveSessions("sepolia", [{ ...(await registration(ACCOUNT, 1001)), block: 1001 }]);
+    classes.set(OTHER, AGENT_ACCOUNT_CLASS_HASH);
     expect(await sync(ctx, "0xb0b")).toEqual([]);
     expect(await store.loadAccount("sepolia")).toBe(OTHER);
     expect(await store.loadSessions("sepolia")).toEqual([]);
@@ -370,7 +376,8 @@ describe("the account, once known", () => {
 
 describe("with an account and no session", () => {
   it("reads what the account holds, and status names it", async () => {
-    const { ctx, out, results, balanceReads } = setUp({ balances: new Map([[ACCOUNT, 9n * ONE]]) });
+    const { ctx, out, results, balanceReads, classes } = setUp({ balances: new Map([[ACCOUNT, 9n * ONE]]) });
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await balance(ctx, out, []);
     expect(balanceReads).toEqual([ACCOUNT]);
@@ -380,7 +387,8 @@ describe("with an account and no session", () => {
   });
 
   it("refuses to read a budget or to send, and says to ask for permissions with a link", async () => {
-    const { ctx, out } = setUp();
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     for (const refused of [budget(ctx, out), send(ctx, out, ["1", "STRK", "0x123"])]) {
       const refusal = await refusalOf(refused);
@@ -391,7 +399,8 @@ describe("with an account and no session", () => {
   });
 
   it("reads the account of a session that has ended, for a bot set up before 0.3.0", async () => {
-    const { ctx, out, balanceReads } = setUp();
+    const { ctx, out, balanceReads, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveSessions("sepolia", [{ ...(await registration(ACCOUNT, 1001, { expiresAt: NOW - 1n })), block: 1001 }]);
     await balance(ctx, out, []);
     expect(balanceReads).toEqual([ACCOUNT]);
@@ -408,6 +417,7 @@ describe("with an account and no session", () => {
 describe("a bot's account is the one its sessions are on, for reading and for spending alike", () => {
   it("refuses another --account for a bot set up before 0.3.0, and pins nothing", async () => {
     const { ctx, out, classes } = setUp();
+    classes.set(OTHER, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveSessions("sepolia", [{ ...(await registration(OTHER, 1001)), block: 1001 }]);
     classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await connect(ctx, out, options());
@@ -422,9 +432,11 @@ describe("a bot's account is the one its sessions are on, for reading and for sp
   });
 
   it("never spends in a session kept on another account than the one it reads", async () => {
-    const { ctx, out } = setUp();
+    const { ctx, out, classes } = setUp();
     // Left by an earlier build, or by hand: the account kept is one, and a session is kept on another.
+    classes.set(OTHER, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveSessions("sepolia", [{ ...(await registration(OTHER, 1001)), block: 1001 }]);
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     const { requireAccount, requireSession } = await import("../src/context.ts");
     expect(await requireAccount(ctx)).toBe(ACCOUNT);

@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { Account, RpcProvider, Signer, ec, num, stark } from "starknet";
 import { loadTypedDataFromFile } from "@outis-wallet/typed-data/node";
 import {
-  AGENT_ACCOUNT_CLASS_HASH, ORIGINAL_AGENT_CLASS_HASH, SessionKey, boundedApprovalCall,
+  AGENT_ACCOUNT_CLASS_HASH, SessionKey, boundedApprovalCall,
   agentAccountAddress, prepareAgentDeploy, submitAgentDeploy, randomNonce, sessionSignature,
   sessionMessageHash, sessionProofs, executeFromOutsideCall, outsideExecutionHash,
   findRegisteredSessions, prepareSessionInvoke, registerSessionCall, sessionHash, submitSessionInvoke,
@@ -21,6 +21,7 @@ const provider = await RpcProvider.create({ nodeUrl });
 const [local] = await rpc.request("devnet_getPredeployedAccounts", {});
 const deployer = new Account({ provider, address: local.address, signer: local.private_key });
 
+const ORIGINAL_AGENT_CLASS_HASH = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;
 const artifacts = new URL("../artifacts/", import.meta.url);
 const baseline = readdirSync(artifacts).find((name) => name.startsWith("outis-account-0.6.0-") && BigInt(name.slice("outis-account-0.6.0-".length)) === ORIGINAL_AGENT_CLASS_HASH);
 const release = new URL("../../../../outis-contracts/target/release/", import.meta.url);
@@ -59,16 +60,14 @@ async function deploy(classHash) {
   assert.deepEqual(await rpc.call(accountAddress, selector("get_version")), [0n, 6n, 0n]);
   return accountAddress;
 }
-const original = await deploy(ORIGINAL_AGENT_CLASS_HASH);
+await assert.rejects(prepareAgentDeploy(rpc, { owner: signer, chainId, classHash: ORIGINAL_AGENT_CLASS_HASH }), /Unsupported agent class/);
 const sender = await deploy(AGENT_ACCOUNT_CLASS_HASH);
-assert.notEqual(sender, original);
 const address = toHex(sender);
 const account = new Account({ provider, address, signer: new Owner(owner), cairoVersion: "1" });
-const first = new Account({ provider, address: toHex(original), signer: new Owner(owner), cairoVersion: "1" });
-await assert.rejects(first.execute([{ contractAddress: first.address, entrypoint: "upgrade", calldata: [newClass, "0x0"] }]),
+await assert.rejects(account.execute([{ contractAddress: address, entrypoint: "upgrade", calldata: [oldClass, "0x0"] }]),
   (error) => String(error.message).includes("outis/downgrade-not-allowed"));
-assert.equal(await rpc.classHashAt(original), ORIGINAL_AGENT_CLASS_HASH);
-console.log("PASS both 0.6.0 deployment classes derive distinct addresses and reject a same-version upgrade");
+assert.equal(await rpc.classHashAt(sender), AGENT_ACCOUNT_CLASS_HASH);
+console.log("PASS only the bounded-approval class deploys and a same-version upgrade is refused");
 const key = SessionKey.generate();
 const recipient = BigInt(stark.randomAddress());
 const call = (entry, args = []) => rpc.call(sender, selector(entry), args);

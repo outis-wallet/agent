@@ -19,7 +19,7 @@ The user adds the bot in the Outis wallet first (Accounts → Add account → AI
 gives the bot a message with its account's address, and the bot connects without asking for anything:
 
 ```bash
-npm i -g @outis-wallet/agent-cli@0.4.1
+npm i -g @outis-wallet/agent-cli@0.4.2
 outis connect --name "Trader" --json                        # the link and code for the user
 outis connect --wait --account 0x… --json                   # finishes once the account is deployed
 outis balance --json                                        # it can read, but not act, until it asks
@@ -56,11 +56,11 @@ is never sent it.
 
 ## Bounded approvals
 
-CLI 0.4.1 requires a compatible keychain and a new agent account on the
-bounded-approval build of 0.6.0. The CLI checks the exact class hash. An existing account on
-the original 0.6.0 class can keep using ordinary sessions. A same-version upgrade is refused.
-The revised class is declared on mainnet and Sepolia. Set up a separate agent on this class
-before requesting a bounded call.
+CLI 0.4.2 requires the bounded-approval class of Outis 0.6.0 on mainnet or Sepolia,
+including for ordinary sessions. Create a new AI agent and connect to the address it shows.
+The CLI stores this class's state under `v5/<network>` inside the agent home. It leaves older
+files untouched. Use the previous release to manage any older account. Changing versions
+does not revoke existing sessions or move balances.
 
 Use `--approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]` with the same value on
 `connect` and `execute`. Write the amount in whole-token units. Arguments use the normal

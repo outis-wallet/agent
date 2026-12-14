@@ -14,6 +14,10 @@ the account's private balance, where the session has one (see *The private side*
 Always pass `--json` and read the result: `{"ok": true, ...}`, or
 `{"ok": false, "error": {"code", "message", "next"}}`. `next` says what to do.
 
+CLI 0.4.2 only works with the bounded-approval class of Outis 0.6.0. Ask the user to add
+a new AI agent in the matching wallet if they have an older account. Existing sessions on the
+old account remain active until revoked or expired.
+
 ## First: connect to your account
 
 The user sets your account up in their Outis wallet, and gives you a message with its address, its

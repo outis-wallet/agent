@@ -12,7 +12,7 @@ import {
   type Call,
   type Token,
 } from "@outis-wallet/agent/core";
-import { BOUNDED_APPROVAL_CLASS_HASH, MethodNotAllowedError, prepareSessionInvoke, sessionProofs, submitSessionInvoke } from "@outis-wallet/agent";
+import { MethodNotAllowedError, prepareSessionInvoke, sessionProofs, submitSessionInvoke } from "@outis-wallet/agent";
 import type { TransactionProof } from "@outis-wallet/agent/core";
 import { parseCalldata } from "../calldata.ts";
 import { type Context, selectSession, checkRegistration } from "../context.ts";
@@ -88,9 +88,6 @@ export async function checkBeforeSending(ctx: Context, stored: StoredSession, ca
   if (stored.session.expiresAt < now + HOUR) throw explain("session/expiring");
   if (stored.session.feeLimit.amount === 0n) throw explain("session/no-transactions");
   const scoped = calls.some((c) => c.to === 0n);
-  if (scoped && await ctx.rpc.classHashAt(stored.account) !== BOUNDED_APPROVAL_CLASS_HASH) {
-    throw new CliError("usage", "This account needs the bounded-approval build of Outis 0.6.0. Use a new agent on that class.");
-  }
   for (const { token, amount } of outgoing) {
     if (scoped && !stored.session.spendingLimits.some((l) => l.token === token.address && l.period === 0n)) {
       throw new CliError("over_budget", "A bounded approval requires a lifetime budget for the token");

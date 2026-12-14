@@ -1,6 +1,6 @@
 import { Rpc, STRK, invokeTransactionHash, selector, toHex, transferCall, type RawFeeEstimate } from "../src/core/index.ts";
 import { describe, expect, it, vi } from "vitest";
-import { SessionKey, prepareSessionInvoke, serializeSession, submitSessionInvoke, type Session } from "../src/index.ts";
+import { AGENT_ACCOUNT_CLASS_HASH, SessionKey, prepareSessionInvoke, serializeSession, submitSessionInvoke, type Session } from "../src/index.ts";
 
 const key = SessionKey.fromPrivateKey("0x12345");
 const session: Session = {
@@ -25,6 +25,7 @@ const estimate: RawFeeEstimate = {
 
 function fixture() {
   const rpc = new Rpc("http://unused.invalid");
+  vi.spyOn(rpc, "classHashAt").mockResolvedValue(AGENT_ACCOUNT_CLASS_HASH);
   vi.spyOn(rpc, "nonce").mockResolvedValue(7n);
   const estimation = vi.spyOn(rpc, "estimateFee").mockResolvedValue(estimate);
   return { rpc, estimation };
@@ -90,6 +91,18 @@ describe("session invokes", () => {
       account_deployment_data: [], tip: "0x0", paymaster_data: [],
       nonce_data_availability_mode: "L1", fee_data_availability_mode: "L1",
     }));
+  });
+
+  it("refuses the retired class for ordinary calls, even on a previously prepared invoke", async () => {
+    const { rpc, estimation } = fixture();
+    const prepared = await prepareSessionInvoke(rpc, args);
+    estimation.mockClear();
+    vi.mocked(rpc.classHashAt).mockResolvedValue(0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n);
+    const submit = vi.spyOn(rpc, "addInvokeTransaction");
+    await expect(prepareSessionInvoke(rpc, args)).rejects.toThrow("Unsupported agent class");
+    await expect(submitSessionInvoke(rpc, prepared, key)).rejects.toThrow("Unsupported agent class");
+    expect(estimation).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("rejects a wrong key or forbidden call before requesting an estimate", async () => {

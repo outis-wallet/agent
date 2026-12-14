@@ -76,12 +76,13 @@ function assertSessionSigner(session: Session, signer: Signer): void {
  * Owner calls on an agent account use core's prepareInvoke/submitInvoke instead.
  */
 export async function prepareSessionInvoke(
-  rpc: Pick<Rpc, "nonce" | "estimateFee">,
+  rpc: Pick<Rpc, "nonce" | "estimateFee" | "classHashAt">,
   args: { chainId: bigint; sender: bigint; session: Session; signer: Signer; calls: Call[]; bounds?: ResourceBounds; proof?: TransactionProof; nonce?: bigint },
 ): Promise<PreparedSessionInvoke> {
   const { chainId, sender, session, signer, calls, proof } = args;
   assertSessionSigner(session, signer);
   const proofs = sessionProofs(session, calls);
+  if (await rpc.classHashAt(sender) !== AGENT_ACCOUNT_CLASS_HASH) throw new Error("Unsupported agent class");
   const placeholder = sessionSignature({
     session, sessionSignature: { signer, r: 1n, s: 1n }, proofs,
   });
@@ -113,8 +114,9 @@ export async function prepareSessionInvoke(
 }
 
 /** Signs and submits a prepared invoke using the registered session key. */
-export async function submitSessionInvoke(rpc: Pick<Rpc, "addInvokeTransaction">, prepared: PreparedSessionInvoke, key: SessionKey): Promise<bigint> {
+export async function submitSessionInvoke(rpc: Pick<Rpc, "addInvokeTransaction" | "classHashAt">, prepared: PreparedSessionInvoke, key: SessionKey): Promise<bigint> {
   assertSessionSigner(prepared.session, key.signer);
+  if (await rpc.classHashAt(prepared.sender) !== AGENT_ACCOUNT_CLASS_HASH) throw new Error("Unsupported agent class");
   const identity = sessionHash(prepared.session, prepared.chainId, prepared.sender);
   const signature = sessionSignature({
     session: prepared.session,
@@ -176,5 +178,8 @@ export async function prepareAgentDeploy(rpc: Pick<Rpc, "estimateFee">, args: { 
 
 /** Submits the deployment with the owner's signature over prepared.hash. */
 export async function submitAgentDeploy(rpc: Pick<Rpc, "addDeployAccountTransaction">, prepared: PreparedAgentDeploy, signature: SignerSignature): Promise<bigint> {
+  if (prepared.classHash !== AGENT_ACCOUNT_CLASS_HASH || prepared.address !== agentAccountAddress(prepared.owner)) {
+    throw new Error("Unsupported agent deployment");
+  }
   return rpc.addDeployAccountTransaction(deployTransaction(prepared.owner, prepared.classHash, prepared.bounds, VERSION, serializeAccountSignature(signature)));
 }

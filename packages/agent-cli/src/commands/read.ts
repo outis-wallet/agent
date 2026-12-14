@@ -13,7 +13,7 @@ import {
 } from "@outis-wallet/agent/core";
 import { approvalTokens, limitTokens } from "@outis-wallet/agent";
 import type { Context } from "../context.ts";
-import { checkRegistration, ownSessions, requireAccount, requireSession } from "../context.ts";
+import { checkAgentClass, checkRegistration, ownSessions, requireAccount, requireSession } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
 import { loadAccount, loadKey, loadRequest, loadSessions, newestAccount } from "../store.ts";
 import { fingerprint } from "./connect.ts";
@@ -26,8 +26,9 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
   const request = await loadRequest(name);
   const sessions = await loadSessions(name);
   const account = (await loadAccount(name)) ?? newestAccount(sessions);
+  if (account !== undefined) await checkAgentClass(ctx, account);
   const now = await ctx.now();
-  const listed = sessions.map((s) => ({
+  const listed = sessions.filter((s) => s.account === account).map((s) => ({
     account: toHex(s.account),
     session: toHex(s.hash),
     expiresAt: Number(s.session.expiresAt),

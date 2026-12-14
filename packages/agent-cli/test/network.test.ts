@@ -25,11 +25,20 @@ describe("the network of a command that names none", () => {
     const home = await mkdtemp(join(tmpdir(), "outis-cli-network-"));
     homes.push(home);
     for (const name of accounts) {
-      await mkdir(join(home, name), { recursive: true });
-      await writeFile(join(home, name, "account.json"), JSON.stringify({ account: "0xa11ce" }));
+      await mkdir(join(home, "v5", name), { recursive: true });
+      await writeFile(join(home, "v5", name, "account.json"), JSON.stringify({ account: "0xa11ce" }));
     }
     vi.stubEnv("OUTIS_AGENT_HOME", home);
   };
+  it("ignores accounts kept in the previous class's home", async () => {
+    await homeWith([]);
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const old = join(process.env.OUTIS_AGENT_HOME!, "mainnet");
+    await mkdir(old);
+    await writeFile(join(old, "account.json"), JSON.stringify({ account: "0xa11ce" }));
+    expect(network().name).toBe("sepolia");
+  });
   afterEach(async () => {
     const { rm } = await import("node:fs/promises");
     for (const home of homes.splice(0)) await rm(home, { recursive: true, force: true });

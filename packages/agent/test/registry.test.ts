@@ -1,6 +1,6 @@
 import { Rpc, selector, toHex } from "../src/core/index.ts";
 import { describe, expect, it, vi } from "vitest";
-import { AGENT_DEPLOYMENT_CLASSES, agentDeploymentClass, prepareAgentDeploy, submitAgentDeploy, AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata, decodeRegistrationData, findRegisteredSessions, registerSessionCall, serializeSession, sessionHash, type Session } from "../src/index.ts";
+import { agentDeploymentClass, prepareAgentDeploy, submitAgentDeploy, AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata, decodeRegistrationData, findRegisteredSessions, registerSessionCall, serializeSession, sessionHash, type Session } from "../src/index.ts";
 
 const chainId = 0x534e5f5345504f4c4941n;
 const account = 0x123n;
@@ -49,9 +49,9 @@ describe("registration discovery", () => {
     expect(classHash).toHaveBeenCalledWith(account);
   });
 
-  it("ignores a convincing registration from the wrong account class", async () => {
+  it.each([0xdeadn, 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n])("ignores registrations from a different deployment class", async (other) => {
     const { rpc, classHash } = fixture();
-    classHash.mockResolvedValue(0xdeadn);
+    classHash.mockResolvedValue(other);
     expect(await findRegisteredSessions(rpc, args)).toEqual([]);
   });
 
@@ -130,7 +130,7 @@ describe("a registration's data, as the indexer serves it", () => {
 });
 
 
-describe("the two 0.6.0 agent classes", () => {
+describe("the bounded-approval 0.6.0 class", () => {
   it("keeps the derivation, estimate and submission on the same deployment class", async () => {
     const owner = { pubkey: 0x1234n };
     const seen: string[] = [];
@@ -142,16 +142,18 @@ describe("the two 0.6.0 agent classes", () => {
       },
       async addDeployAccountTransaction(tx: Record<string, unknown>) { seen.push(String(tx.class_hash)); return 1n; },
     };
-    const addresses = new Set<bigint>();
-    for (const classHash of AGENT_DEPLOYMENT_CLASSES) {
-      const prepared = await prepareAgentDeploy(rpc, { owner, chainId: 0x534e5f4d41494en, classHash });
-      expect(agentDeploymentClass(owner, prepared.address)).toBe(classHash);
-      if (classHash === AGENT_ACCOUNT_CLASS_HASH) expect(prepared.address).toBe(agentAccountAddress(owner));
-      addresses.add(prepared.address);
-      await submitAgentDeploy(rpc, prepared, { signer: owner, r: 1n, s: 2n });
-      expect(seen.splice(0).map(BigInt)).toEqual([classHash, classHash]);
-    }
-    expect(addresses.size).toBe(2);
+    const retired = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;
+    const chainId = 0x534e5f4d41494en;
+    expect(() => agentAccountAddress(owner, undefined, retired)).toThrow("Unsupported agent class");
+    await expect(prepareAgentDeploy(rpc, { owner, chainId, classHash: retired })).rejects.toThrow("Unsupported agent class");
+    expect(seen).toEqual([]);
+    const prepared = await prepareAgentDeploy(rpc, { owner, chainId });
+    expect(agentDeploymentClass(owner, prepared.address)).toBe(AGENT_ACCOUNT_CLASS_HASH);
+    expect(prepared.address).toBe(agentAccountAddress(owner));
+    const signature = { signer: owner, r: 1n, s: 2n };
+    await expect(submitAgentDeploy(rpc, { ...prepared, classHash: retired }, signature)).rejects.toThrow("Unsupported agent deployment");
+    await submitAgentDeploy(rpc, prepared, signature);
+    expect(seen.map(BigInt)).toEqual([AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_CLASS_HASH]);
     expect(agentDeploymentClass(owner, 1n)).toBeUndefined();
   });
 });
