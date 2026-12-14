@@ -1,6 +1,6 @@
 {
   "name": "@outis-wallet/agent-cli",
-  "version": "0.4.0-rc.0",
+  "version": "0.4.1",
   "description": "Outis agent wallet CLI: a bot spends from an account of its own, within limits the user sets in Outis",
   "keywords": [
     "outis",

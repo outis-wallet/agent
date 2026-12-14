@@ -38,7 +38,7 @@ The wallet's screens and the CLI's checks aren't what stop it. A session allows 
 - **Until it ends.** A session has an expiry, and the user can revoke it at any time. Changing the
   account's owner ends every session too.
 
-Raw allowances and operator grants remain forbidden. The 0.4.0 release candidate supports one
+Raw allowances and operator grants remain forbidden. Version 0.4.1 supports one
 [transaction-scoped approval](packages/agent-cli/README.md#bounded-approvals) at a time on a new
 agent account using the revised 0.6.0 class. It binds the exact action, clears its allowance in the same transaction
 and charges the greater of the grant and the token's net debit to a lifetime budget.
