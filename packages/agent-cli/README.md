@@ -76,7 +76,9 @@ outis connect --network mainnet --wait --json
 outis execute --network mainnet --approval "$action" --json
 ```
 
-The wallet offers STRK, ETH and USDC plus mainnet DTICKET for scoped calls. The proposal
+The wallet offers STRK, ETH and USDC for ordinary budgets. A scoped call may name any ERC-20
+by contract address; mainnet DTICKET also has a symbol alias. The wallet reads unfamiliar token
+metadata from the chain and shows its full address for review. The proposal
 must include the lifetime token limit. The owner can edit that limit. The account requires
 an initial zero allowance, sets the exact grant, invokes only the committed spender call
 and clears any remainder. Each success consumes at least the full grant. A grant of one

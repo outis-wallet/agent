@@ -80,7 +80,8 @@ outis connect --name "<your name>" --ask send --limit 10:STRK --fees 2 --for 1d 
 ```
 
 - `--limit <amount>:<token>` is what the session may spend of one token, in all. Give one for each
-  token the task spends. Standard budgets cover STRK, ETH and USDC. The candidate also supports mainnet DTICKET for bounded calls.
+  token the task spends. Standard budgets cover STRK, ETH and USDC. A bounded call may budget any
+  token by its contract address; DTICKET also has a mainnet symbol alias.
 - `--fees <STRK>` is what your transactions may pay in network fees, in all.
 - `--for 1d|7d|30d` is how long the session lasts.
 
@@ -122,6 +123,9 @@ mainnet DTICKET before a session lists it.
 
 For a bounded ERC-20 payment on the revised 0.6.0 class, ask for
 `--approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]` and an explicit `--limit TOTAL:TOKEN`.
+Give an unfamiliar token by address. The CLI reads its decimals from the token contract; check the
+full address and the amount in the wallet before approving. The wallet reads the token again rather
+than trusting a symbol or decimal count in the link.
 Use the exact same approval string alone with `outis execute --approval` after approval.
 Verify the spender, entrypoint, amount and each argument with the application, including
 the intended recipient. A successful call uses at least the full grant from the lifetime

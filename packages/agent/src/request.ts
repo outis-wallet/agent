@@ -1,4 +1,4 @@
-import { approvalTokens, checkedApprovals, type RequestedApproval } from "./approval.ts";
+import { checkedApprovals, type RequestedApproval } from "./approval.ts";
 import { ETH, SN_SEPOLIA, STRK, USDC, USDC_SEPOLIA, base64UrlDecode, base64UrlEncode, selector, signerGuid, toHex, utf8, type Token } from "./core/index.ts";
 import { structHash, typeHash } from "@outis-wallet/typed-data";
 import type { TypedData } from "starknet";
@@ -26,7 +26,7 @@ export type RequestedMessage = {
 export const SESSION_DAYS = [1, 7, 30] as const;
 
 /**
- * Standard budget tokens. Extra tokens in approvalTokens are only offered for scoped actions.
+ * Standard tokens for ordinary send and swap budgets. A bounded approval may use any token address.
  */
 export function limitTokens(chainId: bigint): Token[] {
   return [STRK, ETH, chainId === SN_SEPOLIA ? USDC_SEPOLIA : USDC];
@@ -172,9 +172,8 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
   const limits = r.limits === undefined ? undefined : readLimits(r.limits);
   let approvals: RequestedApproval[] | undefined;
   if (r.v === 2) {
-    const chainId = BigInt(r.chainId);
     try {
-      approvals = checkedApprovals(r.approvals, [...limitTokens(chainId), ...approvalTokens(chainId)], limits?.spending ?? [], r.methods);
+      approvals = checkedApprovals(r.approvals, limits?.spending ?? [], r.methods);
     } catch (error) {
       throw new InvalidAgentRequestError(error instanceof Error ? error.message : "invalid approvals");
     }

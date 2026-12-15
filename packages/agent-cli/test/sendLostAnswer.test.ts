@@ -358,7 +358,7 @@ describe("session selection before submission", () => {
     const { node, ctx, out, extra } = await setUp();
     node.accountClass = BOUNDED_APPROVAL_CLASS_HASH;
     const action = "STRK:0x123:buy:101:0,0xabc,0";
-    const { call } = parseApproval(CHAIN_ID, action);
+    const { call } = await parseApproval(ctx, action);
     const allowedMethods = [{ contract: call.to, selector: call.selector }];
     const hash = await extra({ allowedMethods, spendingLimits: [{ token: STRK.address, amount: 200n * ONE, period: 0n }] });
     await extra({ allowedMethods, spendingLimits: [{ token: STRK.address, amount: 200n * ONE, period: 60n }] });
@@ -391,7 +391,7 @@ describe("session selection before submission", () => {
   it("requires the current class and a standalone call matching the complete approved payload", async () => {
     const { node, ctx, out, extra } = await setUp();
     const action = "STRK:0x123:buy:1:0,0xabc,0";
-    const { call } = parseApproval(CHAIN_ID, action);
+    const { call } = await parseApproval(ctx, action);
     const hash = await extra({ allowedMethods: [{ contract: call.to, selector: call.selector }] });
     const run = (args: string[]) => execute(ctx, out, [], undefined, args);
     node.accountClass = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;

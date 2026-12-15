@@ -28,13 +28,15 @@ const ACCOUNT = 0xa11cen;
 const OTHER = 0xb0bn;
 const ONE = 10n ** 18n;
 
-function setUp(node: { balances?: Map<bigint, bigint> } = {}) {
+function setUp(node: { balances?: Map<bigint, bigint>; decimals?: Map<bigint, bigint> } = {}) {
   const classes = new Map<bigint, bigint>();
   const balanceReads: bigint[] = [];
   const rpc = {
     blockNumber: async () => 1000,
     classHashAt: async (address: bigint) => classes.get(address),
     async call(_to: bigint, entry: bigint, calldata: bigint[]) {
+      if (entry === selector("decimals") && node.decimals?.has(_to)) return [node.decimals.get(_to)!];
+      if (entry === selector("symbol") && node.decimals?.has(_to)) return [0n];
       if (entry === selector("is_session_registered")) return [1n];
       if (entry === selector("is_session_revoked")) return [0n];
       if (entry === selector("balance_of")) {
@@ -452,12 +454,22 @@ describe("a bot's account is the one its sessions are on, for reading and for sp
 
 describe("exact approval requests", () => {
   const action = "STRK:0x123:buy:1:0,0xabc,u256:2";
+  it("accepts a token by address with an exact budget and contract decimals", async () => {
+    const address = 0x123456n;
+    const { ctx, out, results } = setUp({ decimals: new Map([[address, 18n]]) });
+    const action = `0x${address.toString(16)}:0x123:buy:4.7:1,0xabc`;
+    await connect(ctx, out, options({ approvals: [action], limits: [`4.7:0x${address.toString(16)}`] }));
+    const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
+    expect(asked.approvals![0]).toMatchObject({ token: "0x123456", amount: "4700000000000000000" });
+    await expect(connect(ctx, out, options({ approvals: [action], limits: [`4.6:0x${address.toString(16)}`] })))
+      .rejects.toMatchObject({ code: "usage" });
+  });
   it("uses the same arguments and units at review and execution, and waits for a session", async () => {
     const { ctx, out, results } = setUp();
     await connect(ctx, out, options({ approvals: [action], limits: ["1:STRK"] }));
     const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
     expect(asked.v).toBe(2);
-    expect(asked.approvals).toEqual([parseApproval(CHAIN_ID, action).policy]);
+    expect(asked.approvals).toEqual([(await parseApproval(ctx, action)).policy]);
     expect(asked.approvals![0]!.calldata).toEqual(["0x0", "0xabc", "0x2", "0x0"]);
     expect(asked.methods).toEqual([]);
     expect((await refusalOf(connect(ctx, out, once({ approvals: [action + "0"], limits: ["1:STRK"] })))).code).toBe("usage");
@@ -476,7 +488,7 @@ describe("exact approval requests", () => {
     await connect(main, out, options({ approvals: [text], limits: ["1:DTICKET"] }));
     const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
     expect(asked.approvals![0]!.amount).toBe(ONE.toString());
-    expect(() => parseApproval(CHAIN_ID, text)).toThrow();
-    expect(() => parseApproval(SN_MAIN, "DTICKET:0x123:approve:1")).toThrow();
+    await expect(parseApproval(setUp().ctx, text)).rejects.toThrow();
+    await expect(parseApproval(main, "DTICKET:0x123:approve:1")).rejects.toThrow();
   });
 });

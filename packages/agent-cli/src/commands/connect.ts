@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { STRK, parseAmount, selector, toHex } from "@outis-wallet/agent/core";
 import {
-  approvalTokens,
   type RequestedApproval,
   InvalidAgentRequestError,
   agentRequestLink,
@@ -124,11 +123,11 @@ export async function parseLimits(ctx: Context, options: LimitOptions, approvals
   const named = options.limits ?? [];
   if (named.length === 0 && options.fees === undefined && options.for === undefined) return undefined;
   const spending: RequestedLimits["spending"] = [];
-  // The tokens the wallet's approval has a budget for. It refuses a link that names any other.
+  // Ordinary spend tokens plus the exact token addresses named by bounded approvals.
   const chainId = named.length === 0 ? undefined : await ctx.chainId();
   const budgeted = chainId === undefined ? [] : [
     ...limitTokens(chainId),
-    ...approvalTokens(chainId).filter((token) => approvals.some((a) => BigInt(a.token) === token.address)),
+    ...await Promise.all(approvals.map((approval) => resolveToken(ctx, approval.token))),
   ];
   for (const text of named) {
     const at = text.lastIndexOf(":");
@@ -170,7 +169,9 @@ export async function connect(
   // checked before anything is saved: a refused request leaves the pending one as it was
   const methods = options.methods.map(parseMethod);
   const messages = await Promise.all(options.messages.map((file) => parseMessage(file, chainId)));
-  const approvals = options.approvals?.length ? options.approvals.map((text) => parseApproval(chainId, text).policy) : undefined;
+  const approvals = options.approvals?.length
+    ? (await Promise.all(options.approvals.map((text) => parseApproval(ctx, text)))).map(({ policy }) => policy)
+    : undefined;
   const limits = await parseLimits(ctx, options, approvals);
   /** What this command's flags ask for. */
   const asked = { asks: options.asks, methods, messages, approvals, limits };

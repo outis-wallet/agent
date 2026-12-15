@@ -205,15 +205,22 @@ describe("transaction-scoped approvals", () => {
     ...request(), chainId: toHex(SN_MAIN), v: 2, approvals: [approval], methods: [], asks: [], messages: [],
     limits: { spending: [{ token, amount: "5" }], fees: "1", days: 1 },
   };
-  it("round trips only as v2 with a sufficient, chain-specific budget", () => {
+  it("round trips only as v2 with a sufficient bounded budget", () => {
     expect(readAgentRequest(fragmentOf(valid))).toEqual(valid);
     for (const patch of [
       { v: 1 }, { approvals: [] }, { approvals: [approval, approval] }, { limits: undefined },
-      { chainId: request().chainId }, { methods: [{ contract: "0x0", entrypoint: "buy", selector: toHex(selector("buy")) }] },
+      { methods: [{ contract: "0x0", entrypoint: "buy", selector: toHex(selector("buy")) }] },
       { methods: [{ contract: approval.spender, entrypoint: "buy", selector: toHex(selector("buy")) }] },
     ]) expect(() => readAgentRequest(fragmentOf({ ...valid, ...patch }))).toThrow();
   });
-  it("rejects unreviewed tokens, raw approvals and malformed or excessive grants", () => {
+  it("accepts an arbitrary token address only with its matching bounded budget", () => {
+    const other = "0x123456";
+    const changed = { ...valid, approvals: [{ ...approval, token: other }],
+      limits: { ...valid.limits, spending: [{ token: other, amount: "5" }] } };
+    expect(readAgentRequest(fragmentOf(changed))).toEqual(changed);
+    expect(() => readAgentRequest(fragmentOf({ ...changed, limits: valid.limits }))).toThrow();
+  });
+  it("rejects raw approvals and malformed or excessive grants", () => {
     for (const patch of [
       { token: "0x1" }, { amount: "6" }, { amount: "0" }, { amount: String(1n << 128n) }, { spender: token },
       { spender: "0x0" }, { entrypoint: "approve" }, { entrypoint: "setApprovalForAll" }, { calldata: ["-1"] },

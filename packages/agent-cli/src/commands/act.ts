@@ -413,7 +413,7 @@ export async function execute(ctx: Context, out: Printer, [contract, entrypoint,
     if (approvals.length !== 1 || contract !== undefined || callsFile !== undefined) {
       throw new CliError("usage", "Run one --approval by itself");
     }
-    const { policy, call, token, amount } = parseApproval(await ctx.chainId(), approvals[0]!);
+    const { policy, call, token, amount } = await parseApproval(ctx, approvals[0]!);
     await act(ctx, out, [call], [{ token, amount }], `${policy.entrypoint} on ${policy.spender} with ${token.symbol}`);
     return;
   }

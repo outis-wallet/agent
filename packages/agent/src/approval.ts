@@ -10,7 +10,7 @@ const FORBIDDEN = new Set([
   "safe_batch_transfer_from", "safeBatchTransferFrom",
 ]);
 
-/** Reviewed additional ERC-20s, restricted to the bounded action. Never trust metadata from a link. */
+/** Additional known token aliases for display and CLI input; this is not an approval allowlist. */
 export function approvalTokens(chainId: bigint): Token[] {
   return chainId === SN_MAIN ? [{
     address: 0x0452810188c4cb3aebd63711a3b445755bc0d6c4f27b923fdd99b1a118858136n,
@@ -54,9 +54,9 @@ export function boundedApprovalCall(policy: RequestedApproval): Call {
   return { to: 0n, selector: BigInt(hash.computePoseidonHashOnElements(calldata)), calldata };
 }
 
-/** Parse only reviewed tokens on this chain. Recompute the commitment instead of accepting a supplied digest. */
+/** Recompute the commitment instead of accepting a supplied digest. */
 export function checkedApprovals(
-  input: unknown, tokens: Token[], limits: {token: string; amount: string}[], methods: {contract: string; selector: string}[],
+  input: unknown, limits: {token: string; amount: string}[], methods: {contract: string; selector: string}[],
 ): RequestedApproval[] {
   if (!Array.isArray(input) || !input.length || input.length > 8) throw new Error("invalid approval list");
   const seen = new Set<bigint>();
@@ -64,7 +64,6 @@ export function checkedApprovals(
     const call = boundedApprovalCall(item);
     const token = BigInt(item.token);
     const spender = BigInt(item.spender);
-    if (!tokens.some((t) => t.address === token)) throw new Error("unreviewed approval token");
     const budget = limits.find((l) => BigInt(l.token) === token);
     if (!budget || BigInt(budget.amount) < BigInt(item.amount)) throw new Error("approval needs a sufficient token budget");
     if (methods.some((m) => BigInt(m.contract) === spender && BigInt(m.selector) === selector(item.entrypoint))) {
