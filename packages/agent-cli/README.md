@@ -19,7 +19,7 @@ The user adds the bot in the Outis wallet first (Accounts → Add account → AI
 gives the bot a message with its account's address, and the bot connects without asking for anything:
 
 ```bash
-npm i -g @outis-wallet/agent-cli
+npm i -g @outis-wallet/agent-cli@0.4.3
 outis connect --name "Trader" --json                        # the link and code for the user
 outis connect --wait --account 0x… --json                   # finishes once the account is deployed
 outis balance --json                                        # it can read, but not act, until it asks
@@ -53,3 +53,47 @@ of the same network.
 Outis's own nodes answer the wallet only, which they tell by the origin a request names. The CLI names
 that origin (`https://key.outis.xyz`) to Outis's node, since 0.3.2. A node you name in `OUTIS_RPC_URL`
 is never sent it.
+
+## Bounded approvals
+
+CLI 0.4.3 requires the bounded-approval class of Outis 0.6.0 on mainnet or Sepolia,
+including for ordinary sessions. Create a new AI agent and connect to the address it shows.
+The CLI stores this class's state under `v5/<network>` inside the agent home. It leaves older
+files untouched. Use the previous release to manage any older account. Changing versions
+does not revoke existing sessions or move balances.
+
+Use `--approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]` with the same value on
+`connect` and `execute`. Write the amount in whole-token units. Arguments use the normal
+calldata syntax, including `u256:N`. Verify the spender address, action ABI and recipient
+before requesting the session. For a ticket payment with the player in the second argument,
+the flow on the new agent is
+
+```sh
+action="DTICKET:${SPENDER}:new_game:1:0,${PLAYER},0"
+outis connect --network mainnet --approval "$action" --limit 1:DTICKET --for 1d --json
+# After the owner has reviewed the link and approved it
+outis connect --network mainnet --wait --json
+outis execute --network mainnet --approval "$action" --json
+```
+
+The wallet offers STRK, ETH and USDC for ordinary budgets. A scoped call may name any ERC-20
+by contract address; mainnet DTICKET also has a symbol alias. The wallet reads unfamiliar token
+metadata from the chain and shows its full address for review. The proposal
+must include the lifetime token limit. The owner can edit that limit. The account requires
+an initial zero allowance, sets the exact grant, invokes only the committed spender call
+and clears any remainder. Each success consumes at least the full grant. A grant of one
+and a budget of one therefore allow one success. Raw approvals, NFT operators and mixed
+batches remain unavailable. A changed argument requires a new commitment.
+
+A partial fill may spend less than the grant. The full grant must fit the remaining budget.
+The CLI simulates the debit and checks fee funding separately. The wallet excludes every token
+requested for a bounded call from Send and Swap in that request, even if the owner unticks it.
+
+The CLI tries active sessions newest first, preferring the last registration within a block.
+A single session must cover all calls and the known
+spending and fee requirements. A private operation remains tied to its proof. The CLI never
+retries submission using another session. `status --json` lists method commitments, and
+`budget --session HASH --json` looks up a specific session. Transaction and signing results
+include the selected session hash in JSON. Without a hash, `budget` checks the newest active
+session. Both modes verify live registration and revocation. By default `balance` includes STRK,
+reviewed approval tokens such as mainnet DTICKET, and tokens from all active sessions.

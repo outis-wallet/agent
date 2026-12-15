@@ -14,6 +14,10 @@ the account's private balance, where the session has one (see *The private side*
 Always pass `--json` and read the result: `{"ok": true, ...}`, or
 `{"ok": false, "error": {"code", "message", "next"}}`. `next` says what to do.
 
+CLI 0.4.3 only works with the bounded-approval class of Outis 0.6.0. Ask the user to add
+a new AI agent in the matching wallet if they have an older account. Existing sessions on the
+old account remain active until revoked or expired.
+
 ## First: connect to your account
 
 The user sets your account up in their Outis wallet, and gives you a message with its address, its
@@ -76,7 +80,8 @@ outis connect --name "<your name>" --ask send --limit 10:STRK --fees 2 --for 1d 
 ```
 
 - `--limit <amount>:<token>` is what the session may spend of one token, in all. Give one for each
-  token the task spends. The wallet has a budget for STRK, ETH and USDC only.
+  token the task spends. Standard budgets cover STRK, ETH and USDC. A bounded call may budget any
+  token by its contract address; DTICKET also has a mainnet symbol alias.
 - `--fees <STRK>` is what your transactions may pay in network fees, in all.
 - `--for 1d|7d|30d` is how long the session lasts.
 
@@ -108,6 +113,27 @@ the user tells you which is theirs.
 outis budget --json      # what is left per token and for fees, and the expiry (a total never resets)
 outis balance --json     # what the account holds
 ```
+
+The CLI selects the newest active session that covers the complete transaction or message.
+Use `outis budget --session HASH --json` to inspect one from `outis status --json`.
+
+The default budget is for the newest active session. Check the specific hash when more than
+one session exists. The default balance includes tokens from all active sessions and also
+mainnet DTICKET before a session lists it.
+
+For a bounded ERC-20 payment on the revised 0.6.0 class, ask for
+`--approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]` and an explicit `--limit TOTAL:TOKEN`.
+Give an unfamiliar token by address. The CLI reads its decimals from the token contract; check the
+full address and the amount in the wallet before approving. The wallet reads the token again rather
+than trusting a symbol or decimal count in the link.
+Use the exact same approval string alone with `outis execute --approval` after approval.
+Verify the spender, entrypoint, amount and each argument with the application, including
+the intended recipient. A successful call uses at least the full grant from the lifetime
+budget, even on a partial fill. Request a one-grant budget for a one-time action. The wallet
+must support v2 requests. Both classes report 0.6.0. The CLI checks the exact class hash.
+An original account needs a separate agent on the revised class to use this feature.
+Changing its session cannot add it. Never move funds between accounts without permission.
+Never request a raw approval or operator grant.
 
 Check `budget` before a plan that spends. Your own transactions stop an hour before the session
 expires (`transactionsUntil`).

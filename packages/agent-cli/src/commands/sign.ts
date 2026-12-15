@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { toHex } from "@outis-wallet/agent/core";
-import { MessageNotAllowedError, sessionMessageSignature } from "@outis-wallet/agent";
+import { structHash, structValues } from "@outis-wallet/typed-data";
+import { messageProof, revisionOneMessage, MessageNotAllowedError, sessionMessageSignature } from "@outis-wallet/agent";
 import type { TypedData } from "starknet";
-import { type Context, requireSession } from "../context.ts";
+import { type Context, selectSession, checkRegistration } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
 import { loadKey } from "../store.ts";
 
@@ -20,23 +21,33 @@ export async function sign(ctx: Context, out: Printer, [file]: string[], minLife
   } catch {
     throw new CliError("usage", "The typed data isn't valid JSON");
   }
-  const stored = await requireSession(ctx);
-  const now = await ctx.now();
-  if (stored.session.expiresAt - now < BigInt(minLifeSeconds)) {
-    throw new CliError("session_expired", `The session ends in less than ${minLifeSeconds} seconds, and the signature may be checked later`, "Run `outis connect` for a new session, or pass --min-life 0 for a message checked right away");
-  }
-  const key = (await loadKey(ctx.network.name))!;
-  let signature: bigint[];
+  let kind: { domainHash: bigint; typeHash: bigint };
   try {
-    signature = sessionMessageSignature({ session: stored.session, chainId: await ctx.chainId(), account: stored.account, message, key });
+    message = revisionOneMessage(message);
+    const [typeHash] = structValues(message.types, message.primaryType, message.message, "1");
+    if (typeHash === undefined) throw new Error("Missing message type");
+    kind = { domainHash: structHash(message.types, "StarknetDomain", message.domain, "1"), typeHash };
   } catch (error) {
-    if (error instanceof MessageNotAllowedError) {
-      throw new CliError("method_not_allowed", "The session doesn't allow signing this kind of message", "Ask the user for a session that does: `outis connect --ask sign`");
-    }
-    throw error;
+    throw new CliError("usage", error instanceof Error ? error.message : "Invalid typed data");
   }
+  const now = await ctx.now();
+  const stored = await selectSession(ctx, async (candidate) => {
+    try {
+      messageProof(candidate.session, kind);
+    } catch (error) {
+      if (error instanceof MessageNotAllowedError) throw new CliError("method_not_allowed", "The session doesn't allow signing this kind of message", "Request it with `outis connect --message`");
+      throw error;
+    }
+    if (candidate.session.expiresAt - now < BigInt(minLifeSeconds)) {
+      throw new CliError("session_expired", `The session ends in less than ${minLifeSeconds} seconds`, "Run `outis connect` for a new session, or pass --min-life 0 for a message checked right away");
+    }
+    await checkRegistration(ctx, candidate);
+    return candidate;
+  });
+  const key = (await loadKey(ctx.network.name))!;
+  const signature = sessionMessageSignature({ session: stored.session, chainId: await ctx.chainId(), account: stored.account, message, key });
   out.result(
-    { account: toHex(stored.account), signature: signature.map(toHex), validUntil: Number(stored.session.expiresAt) },
+    { account: toHex(stored.account), session: toHex(stored.hash), signature: signature.map(toHex), validUntil: Number(stored.session.expiresAt) },
     [`account   ${toHex(stored.account)}`, `signature ${JSON.stringify(signature.map(toHex))}`],
   );
 }

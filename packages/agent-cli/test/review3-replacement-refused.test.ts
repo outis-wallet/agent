@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RpcError, STRK, selector } from "@outis-wallet/agent/core";
-import { sessionHash, type Session } from "@outis-wallet/agent";
+import { AGENT_ACCOUNT_CLASS_HASH, sessionHash, type Session } from "@outis-wallet/agent";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { send } from "../src/commands/act.ts";
 import * as store from "../src/store.ts";
@@ -56,9 +56,10 @@ it("a replacement refused for its nonce doesn't let the next run pay a second ti
   let accountNonce = 7n;
   const submitted: bigint[] = [];
   const rpc = {
+    classHashAt: async () => AGENT_ACCOUNT_CLASS_HASH,
     receipt: async () => undefined,
     transactionStatus: async () => undefined,
-    call: async (_to: bigint, entry: bigint) => (entry === selector("balance_of") ? [100n * ONE, 0n] : [0n, 0n, 0n]),
+    call: async (_to: bigint, entry: bigint) => (entry === selector("is_session_registered") ? [1n] : entry === selector("balance_of") ? [100n * ONE, 0n] : [0n, 0n, 0n]),
     nonce: async () => accountNonce,
     estimateFee: async () => estimate,
     addInvokeTransaction: async (tx: { nonce: string }) => {

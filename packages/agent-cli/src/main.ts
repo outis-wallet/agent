@@ -14,6 +14,7 @@ const HELP = `outis: an Outis agent account, driven by a session the user approv
 Usage: outis <command> [options]
 
   connect [--name N] [--ask send,swap,sign] [--method <contract>:<entrypoint>[:<why>]]...
+          [--approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]]...
           [--message <typed-data.json>]... [--limit <amount>:<token>]... [--fees <STRK>]
           [--for 1d|7d|30d] [--wait] [--account <address>]
                          ask the user for a session: prints a link to approve.
@@ -30,7 +31,9 @@ Usage: outis <command> [options]
                          turn up on more than one
   status                 network, key, account, sessions
   balance [token...]     what the account holds (no session needed)
-  budget                 what the session may still spend, and pay in fees
+  budget [--session HASH]  remaining spending and fees for this session (default newest)
+  execute --approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]
+                         run one exact bounded call with its approved arguments and amount
   send <amount> <token> <recipient>
                          send tokens (token: STRK, ETH, USDC... or an address)
   execute <contract> <entrypoint> [calldata...]
@@ -75,6 +78,8 @@ async function main(argv: string[]): Promise<number> {
       network: { type: "string" },
       name: { type: "string", default: "" },
       ask: { type: "string", default: "" },
+      approval: { type: "string", multiple: true, default: [] },
+      session: { type: "string" },
       method: { type: "string", multiple: true, default: [] },
       message: { type: "string", multiple: true, default: [] },
       limit: { type: "string", multiple: true, default: [] },
@@ -102,12 +107,15 @@ async function main(argv: string[]): Promise<number> {
     const ctx = context(values.network);
     // Outis's node is told the wallet's origin, which it asks for (nodeOrigin.ts).
     globalThis.fetch = withNodeOrigin(globalThis.fetch, ctx.network);
+    if (values.approval.length && command !== "connect" && command !== "execute") throw new CliError("usage", "--approval is for connect and execute");
+    if (values.session !== undefined && command !== "budget") throw new CliError("usage", "--session is for budget");
     switch (command) {
       case "connect":
         await connect(ctx, out, {
           name: values.name,
           asks: values.ask ? values.ask.split(",").map((a) => a.trim()).filter(Boolean) : [],
           methods: values.method,
+          approvals: values.approval,
           messages: values.message,
           limits: values.limit,
           fees: values.fees,
@@ -127,13 +135,13 @@ async function main(argv: string[]): Promise<number> {
         await balance(ctx, out, args);
         break;
       case "budget":
-        await budget(ctx, out);
+        await budget(ctx, out, values.session);
         break;
       case "send":
         await send(ctx, out, args);
         break;
       case "execute":
-        await execute(ctx, out, args, values.calls);
+        await execute(ctx, out, args, values.calls, values.approval);
         break;
       case "call":
         await call(ctx, out, args);

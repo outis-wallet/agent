@@ -42,6 +42,7 @@ export type PreparedSessionInvoke = {
 
 export type PreparedAgentDeploy = {
   kind: "agent-deploy";
+  classHash: bigint;
   chainId: bigint;
   address: bigint;
   owner: Signer;
@@ -75,12 +76,13 @@ function assertSessionSigner(session: Session, signer: Signer): void {
  * Owner calls on an agent account use core's prepareInvoke/submitInvoke instead.
  */
 export async function prepareSessionInvoke(
-  rpc: Pick<Rpc, "nonce" | "estimateFee">,
+  rpc: Pick<Rpc, "nonce" | "estimateFee" | "classHashAt">,
   args: { chainId: bigint; sender: bigint; session: Session; signer: Signer; calls: Call[]; bounds?: ResourceBounds; proof?: TransactionProof; nonce?: bigint },
 ): Promise<PreparedSessionInvoke> {
   const { chainId, sender, session, signer, calls, proof } = args;
   assertSessionSigner(session, signer);
   const proofs = sessionProofs(session, calls);
+  if (await rpc.classHashAt(sender) !== AGENT_ACCOUNT_CLASS_HASH) throw new Error("Unsupported agent class");
   const placeholder = sessionSignature({
     session, sessionSignature: { signer, r: 1n, s: 1n }, proofs,
   });
@@ -112,8 +114,9 @@ export async function prepareSessionInvoke(
 }
 
 /** Signs and submits a prepared invoke using the registered session key. */
-export async function submitSessionInvoke(rpc: Pick<Rpc, "addInvokeTransaction">, prepared: PreparedSessionInvoke, key: SessionKey): Promise<bigint> {
+export async function submitSessionInvoke(rpc: Pick<Rpc, "addInvokeTransaction" | "classHashAt">, prepared: PreparedSessionInvoke, key: SessionKey): Promise<bigint> {
   assertSessionSigner(prepared.session, key.signer);
+  if (await rpc.classHashAt(prepared.sender) !== AGENT_ACCOUNT_CLASS_HASH) throw new Error("Unsupported agent class");
   const identity = sessionHash(prepared.session, prepared.chainId, prepared.sender);
   const signature = sessionSignature({
     session: prepared.session,
@@ -128,7 +131,7 @@ function hashBounds(bounds: ResourceBounds) {
   return { l1_gas: bound(bounds.l1Gas), l2_gas: bound(bounds.l2Gas), l1_data_gas: bound(bounds.l1DataGas) };
 }
 
-function deployTransaction(owner: Signer, bounds: ResourceBounds, version: string, signature: bigint[]): Record<string, unknown> {
+function deployTransaction(owner: Signer, classHash: bigint, bounds: ResourceBounds, version: string, signature: bigint[]): Record<string, unknown> {
   const resources = hashBounds(bounds);
   return {
     type: "DEPLOY_ACCOUNT",
@@ -137,7 +140,7 @@ function deployTransaction(owner: Signer, bounds: ResourceBounds, version: strin
     nonce: "0x0",
     contract_address_salt: toHex(AGENT_ACCOUNT_SALT),
     constructor_calldata: agentConstructorCalldata(owner).map(toHex),
-    class_hash: toHex(AGENT_ACCOUNT_CLASS_HASH),
+    class_hash: toHex(classHash),
     resource_bounds: Object.fromEntries(Object.entries(resources).map(([name, bound]) => [name, {
       max_amount: toHex(bound.max_amount), max_price_per_unit: toHex(bound.max_price_per_unit),
     }])),
@@ -149,16 +152,16 @@ function deployTransaction(owner: Signer, bounds: ResourceBounds, version: strin
 }
 
 /** Estimates deployment at the agents' salt (AGENT_ACCOUNT_SALT). The counterfactual address must already hold STRK for the fee. */
-export async function prepareAgentDeploy(rpc: Pick<Rpc, "estimateFee">, args: { chainId: bigint; owner: Signer }): Promise<PreparedAgentDeploy> {
-  const { chainId, owner } = args;
-  const address = agentAccountAddress(owner);
+export async function prepareAgentDeploy(rpc: Pick<Rpc, "estimateFee">, args: { chainId: bigint; owner: Signer; classHash?: bigint }): Promise<PreparedAgentDeploy> {
+  const { chainId, owner, classHash = AGENT_ACCOUNT_CLASS_HASH } = args;
+  const address = agentAccountAddress(owner, AGENT_ACCOUNT_SALT, classHash);
   const placeholder = serializeAccountSignature({ signer: owner, r: 1n, s: 1n });
-  const estimate = await rpc.estimateFee(deployTransaction(owner, ZERO_BOUNDS, QUERY_VERSION, placeholder));
+  const estimate = await rpc.estimateFee(deployTransaction(owner, classHash, ZERO_BOUNDS, QUERY_VERSION, placeholder));
   // Owner-funded deployment keeps core's 50% margin; only session invokes consume a session fee budget.
   const { bounds, fee } = boundsFromEstimate(estimate, 50n);
   const transactionHash = BigInt(hash.calculateDeployAccountTransactionHash({
     contractAddress: address,
-    classHash: AGENT_ACCOUNT_CLASS_HASH,
+    classHash,
     compiledConstructorCalldata: agentConstructorCalldata(owner).map(toHex),
     salt: AGENT_ACCOUNT_SALT,
     version: VERSION,
@@ -170,10 +173,13 @@ export async function prepareAgentDeploy(rpc: Pick<Rpc, "estimateFee">, args: { 
     tip: 0n,
     paymasterData: [],
   }));
-  return { kind: "agent-deploy", chainId, address, owner, bounds, fee, hash: transactionHash };
+  return { kind: "agent-deploy", classHash, chainId, address, owner, bounds, fee, hash: transactionHash };
 }
 
 /** Submits the deployment with the owner's signature over prepared.hash. */
 export async function submitAgentDeploy(rpc: Pick<Rpc, "addDeployAccountTransaction">, prepared: PreparedAgentDeploy, signature: SignerSignature): Promise<bigint> {
-  return rpc.addDeployAccountTransaction(deployTransaction(prepared.owner, prepared.bounds, VERSION, serializeAccountSignature(signature)));
+  if (prepared.classHash !== AGENT_ACCOUNT_CLASS_HASH || prepared.address !== agentAccountAddress(prepared.owner)) {
+    throw new Error("Unsupported agent deployment");
+  }
+  return rpc.addDeployAccountTransaction(deployTransaction(prepared.owner, prepared.classHash, prepared.bounds, VERSION, serializeAccountSignature(signature)));
 }

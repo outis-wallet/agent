@@ -1,5 +1,5 @@
 import { selector, toHex, type Rpc } from "./core/index.ts";
-import { AGENT_ACCOUNT_CLASS_HASH } from "./account.ts";
+import { supportedAgentClass } from "./account.ts";
 import { allowedMessagesRoot, allowedMethodsRoot, serializeSession, sessionHash, type AllowedMessage, type AllowedMethod, type FeeLimit, type Session, type SpendingLimit } from "./session.ts";
 
 const REGISTERED = selector("SessionRegistered");
@@ -100,7 +100,7 @@ export async function findRegisteredSessions(
       if (!registration) continue;
       const { account } = registration;
       if (!classes.has(account)) classes.set(account, await rpc.classHashAt(account));
-      if (classes.get(account) === AGENT_ACCOUNT_CLASS_HASH) registrations.push(registration);
+      if (supportedAgentClass(classes.get(account))) registrations.push(registration);
     }
     if (page.continuation_token && page.continuation_token === continuationToken) throw new Error("Repeated events continuation token");
     continuationToken = page.continuation_token;

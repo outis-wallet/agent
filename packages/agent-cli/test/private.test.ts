@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { STRK, selector, toHex } from "@outis-wallet/agent/core";
-import { registerSessionCall, sealViewingKey, sessionHash, viewingPublicKey, type Session } from "@outis-wallet/agent";
+import { AGENT_ACCOUNT_CLASS_HASH, registerSessionCall, sealViewingKey, sessionHash, viewingPublicKey, type Session } from "@outis-wallet/agent";
 import { PrivacyPoolABI } from "@starkware-libs/starknet-privacy-sdk/abi";
 import { CairoCustomEnum, CairoOption, CairoOptionVariant, CallData, cairo, shortString } from "starknet";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -98,6 +98,7 @@ async function setUp(node: Node = {}, session: Partial<Session> = {}, others: (k
   const u256 = (value: bigint) => [value & ((1n << 128n) - 1n), value >> 128n];
   const estimate = { l1_gas_consumed: "0x0", l1_gas_price: "0x1", l2_gas_consumed: "0x1000", l2_gas_price: "0x10", l1_data_gas_consumed: "0x10", l1_data_gas_price: "0x1", overall_fee: "0x10010", unit: "FRI" };
   const rpc = {
+    classHashAt: async () => AGENT_ACCOUNT_CLASS_HASH,
     async call(_to: bigint, entry: bigint) {
       if (entry === selector("get_fee_amount")) return [node.poolFee ?? 0n];
       if (entry === selector("allowance")) return u256(node.allowance ?? 1000n * ONE);
@@ -412,8 +413,8 @@ describe("`private setup` keeps only the key the account registered", () => {
     const code = await sealViewingKey({ viewingKey: VIEWING_KEY, prover: PROVER, sessionPubkey: key.signer.pubkey, context });
     await setup(ctx, out, [code]);
     expect(await store.loadPoolAccess("sepolia", ACCOUNT, POOL)).toEqual({ viewingKey: VIEWING_KEY, prover: PROVER });
-    expect((await stat(join(home, "sepolia", "pool.json"))).mode & 0o777).toBe(0o600);
-    expect((await stat(join(home, "sepolia"))).mode & 0o777).toBe(0o700);
+    expect((await stat(join(home, "v5", "sepolia", "pool.json"))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(home, "v5", "sepolia"))).mode & 0o777).toBe(0o700);
     expect(JSON.stringify(results)).not.toContain(VIEWING_KEY.toString(16));
     expect(JSON.stringify(results)).not.toContain(code.slice(10));
   });
@@ -424,7 +425,7 @@ describe("`private setup` keeps only the key the account registered", () => {
     const refusal = await refusalOf(setup(ctx, out, [code]));
     expect(refusal.message).not.toContain(OTHER_KEY.toString(16));
     expect(await store.loadPoolAccess("sepolia", ACCOUNT, POOL)).toBeUndefined();
-    await expect(readFile(join(home, "sepolia", "pool.json"), "utf8")).rejects.toThrow();
+    await expect(readFile(join(home, "v5", "sepolia", "pool.json"), "utf8")).rejects.toThrow();
   });
 
   it("keeps nothing while the account isn't registered, and builds nothing that would register it", async () => {
@@ -470,7 +471,6 @@ describe("the prover the viewing key is sent to", () => {
 // on the chain's word (the review of 2026-11-20, both the library's reviewer and DeepSeek).
 describe("a session for the bot's key on an account that isn't the user's", () => {
   const STRANGER = 0x57a6e7n;
-  const AGENT_CLASS = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;
 
   async function paired() {
     const made = await setUp();
@@ -489,7 +489,6 @@ describe("a session for the bot's key on an account that isn't the user's", () =
     };
     const rpc = made.rpc as unknown as Record<string, unknown>;
     rpc.request = async () => ({ events: [event(ACCOUNT, 7, POOL), event(STRANGER, 8, 0xbad9001n)] });
-    rpc.classHashAt = async () => AGENT_CLASS;
     return made;
   }
 

@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { STRK, selector } from "@outis-wallet/agent/core";
-import { sessionHash, type Session } from "@outis-wallet/agent";
+import { AGENT_ACCOUNT_CLASS_HASH, sessionHash, type Session } from "@outis-wallet/agent";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { send } from "../src/commands/act.ts";
 import * as store from "../src/store.ts";
@@ -49,9 +49,10 @@ async function setUp(accountNonce: bigint) {
   await store.saveUnconfirmed("sepolia", { hash: 0xabc1n, account: ACCOUNT, nonce: 7n, at: Date.now() - 11 * 60_000 });
   const submitted: { nonce: string }[] = [];
   const rpc = {
+    classHashAt: async () => AGENT_ACCOUNT_CLASS_HASH,
     receipt: async () => undefined,
     transactionStatus: async () => undefined,
-    call: async (_to: bigint, entry: bigint) => entry === selector("balance_of") ? [100n * ONE, 0n] : [0n, 0n, 0n],
+    call: async (_to: bigint, entry: bigint) => entry === selector("is_session_registered") ? [1n] : entry === selector("balance_of") ? [100n * ONE, 0n] : [0n, 0n, 0n],
     // What the node says the account's next nonce is. A hostile node may say anything.
     nonce: async () => accountNonce,
     estimateFee: async () => estimate,

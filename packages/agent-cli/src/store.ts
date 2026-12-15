@@ -200,7 +200,12 @@ export async function clearRequest(network: string): Promise<void> {
 
 /** The newest session that hasn't expired, or undefined. */
 export function currentSession(sessions: StoredSession[], now: bigint): StoredSession | undefined {
-  return sessions.filter((s) => s.session.expiresAt >= now).sort((a, b) => b.block - a.block)[0];
+  return newestFirst(sessions).find((s) => s.session.expiresAt >= now);
+}
+
+/** Registrations are appended in event order. Reverse that order to break equal-block ties. */
+export function newestFirst(sessions: StoredSession[]): StoredSession[] {
+  return [...sessions].reverse().sort((a, b) => b.block - a.block);
 }
 
 /**
@@ -208,7 +213,7 @@ export function currentSession(sessions: StoredSession[], now: bigint): StoredSe
  * 0.3.0 has no account.json, and this is its account.
  */
 export function newestAccount(sessions: StoredSession[]): bigint | undefined {
-  return [...sessions].sort((a, b) => b.block - a.block)[0]?.account;
+  return newestFirst(sessions)[0]?.account;
 }
 
 /** The agent's account is the one kept in account.json, or else the one its newest session is on. It is undefined where neither is kept. */

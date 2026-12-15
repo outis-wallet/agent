@@ -1,4 +1,5 @@
 export * from "./account.ts";
+export * from "./approval.ts";
 export * from "./outside.ts";
 export * from "./pool.ts";
 export * from "./registry.ts";

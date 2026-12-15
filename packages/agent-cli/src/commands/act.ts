@@ -14,10 +14,14 @@ import {
 } from "@outis-wallet/agent/core";
 import { MethodNotAllowedError, prepareSessionInvoke, sessionProofs, submitSessionInvoke } from "@outis-wallet/agent";
 import type { TransactionProof } from "@outis-wallet/agent/core";
-import { type Context, requireSession } from "../context.ts";
+import { parseCalldata } from "../calldata.ts";
+import { type Context, selectSession, checkRegistration } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
 import { loadKey, loadUnconfirmed, saveUnconfirmed, takeSendLock, type StoredSession, type Unconfirmed } from "../store.ts";
+import { parseApproval } from "./approval.ts";
 import { remaining, resolveToken } from "./read.ts";
+
+export { parseCalldata } from "../calldata.ts";
 
 // Sending transactions in the session. Everything that can be checked before sending is: the method is
 // allowed, the session has an hour left, the spending and fee budgets cover it, the account holds the
@@ -25,41 +29,19 @@ import { remaining, resolveToken } from "./read.ts";
 
 const HOUR = 3600n;
 
-/** The largest felt, which is the field's prime less one. */
-const FELT_MAX = (1n << 251n) + 17n * (1n << 192n);
-const U256_MAX = (1n << 256n) - 1n;
-const NUMBER = /^(0x[0-9a-fA-F]+|[0-9]+)$/;
-
-/**
- * A number of the calldata, written in decimal digits or as 0x and hex digits, and no more than `max`.
- * Anything else is refused. `BigInt` alone reads "" and "u256:" as 0, takes "-1" and spaces, and has no
- * upper bound, so until 2026-12-08 such a value went out as calldata.
- */
-function numberIn(text: string, max: bigint): bigint {
-  if (!NUMBER.test(text)) throw new SyntaxError(`"${text}" isn't a number`);
-  const value = BigInt(text);
-  if (value > max) throw new RangeError(`${text} is too large`);
-  return value;
-}
-
-function felt(text: string): bigint[] {
-  // u256:N splits a number into its two felts, as Cairo serializes a u256
-  if (text.startsWith("u256:")) {
-    const value = numberIn(text.slice(5), U256_MAX);
-    return [value & ((1n << 128n) - 1n), value >> 128n];
-  }
-  return [numberIn(text, FELT_MAX)];
-}
-
-export function parseCalldata(args: string[]): bigint[] {
-  return args.flatMap(felt);
-}
-
 /** What to do once the fee budget is used up. A total never resets, so only `outis budget` says whether waiting helps. */
 export const FEE_BUDGET_NEXT = "Run `outis budget`. Where it shows no reset, the budget is a total: ask the user for a new session with `outis connect`";
 
 /** Maps a contract's refusal (from an estimate or a receipt) to the CLI's error codes. */
 function explain(reason: string): CliError {
+  if (reason.includes("session/existing-allowance")) return new CliError("reverted", "This spender already has an allowance. The owner must review it before a bounded call.");
+  if (/session\/(revoke-failed|residual-allowance)/.test(reason)) return new CliError("reverted", "The token did not clear its allowance. The bounded call reverted.");
+  if (/session\/(approve-failed|bad-allowance)/.test(reason)) return new CliError("reverted", "The token did not grant the exact requested allowance.");
+  if (reason.includes("session/approval-budget")) return new CliError("over_budget", "The bounded call needs a sufficient lifetime token budget.");
+  if (/session\/(approval-batch|approval-hash|invalid-approval|invalid-token|invalid-spender|invalid-grant|approval-not-allowed)/.test(reason)) {
+    return new CliError("method_not_allowed", "The account refused this approval. Check the exact standalone action and amount against the approved request.");
+  }
+  if (reason.includes("session/not-registered")) return new CliError("session_expired", "The session is no longer registered.");
   if (reason.includes("session/spending-limit")) return new CliError("over_budget", "Over the session's spending limit", "Run `outis budget`, or ask the user for more");
   if (reason.includes("session/fee-limit")) return new CliError("over_budget", "Over the session's fee budget", FEE_BUDGET_NEXT);
   if (reason.includes("session/no-transactions")) return new CliError("method_not_allowed", "This session can't send transactions", "Ask the user for a session with a fee budget: `outis connect`");
@@ -97,15 +79,19 @@ const strkAmount = (amount: bigint) => formatAmount(amount, 18, 18);
  */
 export async function checkBeforeSending(ctx: Context, stored: StoredSession, calls: Call[], outgoing: { token: Token; amount: bigint }[]): Promise<void> {
   const now = await ctx.now();
-  if (stored.session.expiresAt < now + HOUR) throw explain("session/expiring");
-  if (stored.session.feeLimit.amount === 0n) throw explain("session/no-transactions");
   try {
     sessionProofs(stored.session, calls);
   } catch (error) {
     if (error instanceof MethodNotAllowedError) throw explain("session/invalid-call");
     throw error;
   }
+  if (stored.session.expiresAt < now + HOUR) throw explain("session/expiring");
+  if (stored.session.feeLimit.amount === 0n) throw explain("session/no-transactions");
+  const scoped = calls.some((c) => c.to === 0n);
   for (const { token, amount } of outgoing) {
+    if (scoped && !stored.session.spendingLimits.some((l) => l.token === token.address && l.period === 0n)) {
+      throw new CliError("over_budget", "A bounded approval requires a lifetime budget for the token");
+    }
     const left = await spendingLeft(ctx, stored, token.address, now);
     if (left && amount > left.left) {
       throw new CliError("over_budget", "Over the session's spending limit", "Run `outis budget`, or ask the user for more", {
@@ -116,6 +102,8 @@ export async function checkBeforeSending(ctx: Context, stored: StoredSession, ca
         resetsAt: left.resetsAt === undefined ? null : Number(left.resetsAt),
       });
     }
+    // A scoped grant is a cap. Simulation checks the actual debit, even for partial fills.
+    if (scoped) continue;
     const held = await balanceOf(ctx.rpc, token, stored.account);
     if (held < amount) {
       throw new CliError("out_of_gas", `The account doesn't hold that much ${token.symbol}`, "Ask the user to top the account up", {
@@ -214,7 +202,7 @@ async function settleUnconfirmed(ctx: Context): Promise<Unconfirmed | undefined>
 /**
  * Sends `calls` in the session after the checks above; `outgoing` is what they send out, per token.
  * `proof` is the proof the transaction carries, for a call that applies a private action to its pool,
- * and `stored` the session to send in where it isn't the newest one.
+ * and `stored` pins the action to the session its proof was built for.
  */
 export async function act(
   ctx: Context,
@@ -250,32 +238,37 @@ async function sendLocked(
   const { proof } = options;
   // The nonce of an earlier transaction that may still be applied, which this one must then take.
   const earlier = guarded ? await settleUnconfirmed(ctx) : undefined;
-  const stored = options.stored ?? (await requireSession(ctx));
-  // Only on the account it was sent from. A bot whose account changed since shares no nonce with it.
-  const takes = earlier?.account === stored.account ? earlier.nonce : undefined;
   const key = (await loadKey(ctx.network.name))!;
-  await checkBeforeSending(ctx, stored, calls, outgoing);
-  const now = await ctx.now();
+  const preflight = async (stored: StoredSession) => {
+    // Only on the account it was sent from. A bot whose account changed since shares no nonce with it.
+    const takes = earlier?.account === stored.account ? earlier.nonce : undefined;
+    await checkBeforeSending(ctx, stored, calls, outgoing);
+    if (!options.stored) await checkRegistration(ctx, stored);
+    const now = await ctx.now();
 
-  const chainId = await ctx.chainId();
-  let prepared;
-  try {
-    prepared = await prepareSessionInvoke(ctx.rpc, { chainId, sender: stored.account, session: stored.session, signer: key.signer, calls, proof, ...(takes !== undefined && { nonce: takes }) });
-  } catch (error) {
-    const reason = reasonOf(error);
-    if (reason) throw explain(reason);
-    throw error;
-  }
-  const fees = await feesLeft(ctx, stored, now);
-  if (prepared.fee.max > fees.left) {
-    throw new CliError("over_budget", "Over the session's fee budget", FEE_BUDGET_NEXT, {
-      feesLeft: strkAmount(fees.left),
-      needed: strkAmount(prepared.fee.max),
-      resetsAt: fees.resetsAt === undefined ? null : Number(fees.resetsAt),
-    });
-  }
+    const chainId = await ctx.chainId();
+    let prepared;
+    try {
+      prepared = await prepareSessionInvoke(ctx.rpc, { chainId, sender: stored.account, session: stored.session, signer: key.signer, calls, proof, ...(takes !== undefined && { nonce: takes }) });
+    } catch (error) {
+      const reason = reasonOf(error);
+      if (reason) throw explain(reason);
+      throw error;
+    }
+    const fees = await feesLeft(ctx, stored, now);
+    if (prepared.fee.max > fees.left) {
+      throw new CliError("over_budget", "Over the session's fee budget", FEE_BUDGET_NEXT, {
+        feesLeft: strkAmount(fees.left),
+        needed: strkAmount(prepared.fee.max),
+        resetsAt: fees.resetsAt === undefined ? null : Number(fees.resetsAt),
+      });
+    }
+    return { stored, prepared, takes };
+  };
+  // A private action is already bound to a specific session and proof.
+  const { stored, prepared, takes } = options.stored ? await preflight(options.stored) : await selectSession(ctx, preflight);
   const strk = await balanceOf(ctx.rpc, STRK, stored.account);
-  const sendingStrk = outgoing.find((o) => o.token.address === STRK.address)?.amount ?? 0n;
+  const sendingStrk = calls.some((c) => c.to === 0n) ? 0n : outgoing.find((o) => o.token.address === STRK.address)?.amount ?? 0n;
   if (strk < prepared.fee.max + sendingStrk) {
     throw new CliError("out_of_gas", "Not enough STRK for the fee", "Ask the user to top the account up", {
       account: toHex(stored.account), balance: strkAmount(strk), needed: strkAmount(prepared.fee.max + sendingStrk),
@@ -331,6 +324,7 @@ async function sendLocked(
     {
       transaction: toHex(transactionHash),
       account: toHex(stored.account),
+      session: toHex(stored.hash),
       fee: strkAmount(fee),
       feeCharged: strkAmount(prepared.fee.max),
       feesLeft: feesAfter === undefined ? null : strkAmount(feesAfter),
@@ -414,7 +408,15 @@ async function readJson(source: string): Promise<unknown> {
  * Sends one call (`outis execute <contract> <entrypoint> [calldata...]`), or several in one transaction
  * (`outis execute --calls <file|->`). Each call must be one the session allows, or nothing is sent.
  */
-export async function execute(ctx: Context, out: Printer, [contract, entrypoint, ...calldata]: string[], callsFile?: string): Promise<void> {
+export async function execute(ctx: Context, out: Printer, [contract, entrypoint, ...calldata]: string[], callsFile?: string, approvals: string[] = []): Promise<void> {
+  if (approvals.length) {
+    if (approvals.length !== 1 || contract !== undefined || callsFile !== undefined) {
+      throw new CliError("usage", "Run one --approval by itself");
+    }
+    const { policy, call, token, amount } = await parseApproval(ctx, approvals[0]!);
+    await act(ctx, out, [call], [{ token, amount }], `${policy.entrypoint} on ${policy.spender} with ${token.symbol}`);
+    return;
+  }
   if (callsFile !== undefined && contract !== undefined) throw new CliError("usage", "Give the call as arguments, or the calls in --calls, not both");
   if (callsFile === undefined && (!contract || !entrypoint)) throw new CliError("usage", "outis execute <contract> <entrypoint> [calldata...], or outis execute --calls <calls.json | ->");
   const calls = callsFile === undefined ? [callFrom({ contract, entrypoint, calldata }, "the call")] : callsFrom(await readJson(callsFile));

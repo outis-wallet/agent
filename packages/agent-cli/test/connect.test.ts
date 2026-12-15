@@ -1,7 +1,8 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { selector } from "@outis-wallet/agent/core";
+import { SN_MAIN, selector } from "@outis-wallet/agent/core";
+import { parseApproval } from "../src/commands/approval.ts";
 import { AGENT_ACCOUNT_CLASS_HASH, readAgentRequest, type RegisteredSession, type Session } from "@outis-wallet/agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -27,13 +28,17 @@ const ACCOUNT = 0xa11cen;
 const OTHER = 0xb0bn;
 const ONE = 10n ** 18n;
 
-function setUp(node: { balances?: Map<bigint, bigint> } = {}) {
+function setUp(node: { balances?: Map<bigint, bigint>; decimals?: Map<bigint, bigint> } = {}) {
   const classes = new Map<bigint, bigint>();
   const balanceReads: bigint[] = [];
   const rpc = {
     blockNumber: async () => 1000,
     classHashAt: async (address: bigint) => classes.get(address),
     async call(_to: bigint, entry: bigint, calldata: bigint[]) {
+      if (entry === selector("decimals") && node.decimals?.has(_to)) return [node.decimals.get(_to)!];
+      if (entry === selector("symbol") && node.decimals?.has(_to)) return [0n];
+      if (entry === selector("is_session_registered")) return [1n];
+      if (entry === selector("is_session_revoked")) return [0n];
       if (entry === selector("balance_of")) {
         balanceReads.push(calldata[0]!);
         return [node.balances?.get(calldata[0]!) ?? 0n, 0n];
@@ -108,11 +113,13 @@ describe("a link that asks for nothing", () => {
     expect(await store.loadSessions("sepolia")).toEqual([]);
   });
 
-  it("doesn't finish on an account of another class", async () => {
+  it.each([0x1234n, 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n])("rejects an unsupported account before binding it or switching to it", async (other) => {
     const { ctx, out, classes } = setUp();
-    classes.set(ACCOUNT, 0x1234n);
+    classes.set(ACCOUNT, other);
     await connect(ctx, out, options());
-    expect((await refusalOf(connect(ctx, out, once({ account: "0xa11ce" })))).code).toBe("no_session");
+    expect((await refusalOf(connect(ctx, out, once({ account: "0xa11ce" })))).code).toBe("not_connected");
+    await expect(sync(ctx, "0xa11ce")).rejects.toMatchObject({ code: "not_connected" });
+    expect(await store.loadAccount("sepolia")).toBeUndefined();
     expect(await store.loadRequest("sepolia")).toBeDefined();
   });
 
@@ -324,19 +331,21 @@ describe("the short link", () => {
 
 describe("the account, once known", () => {
   it("stays: another --account is refused, and nothing is changed", async () => {
-    const { ctx, out } = setUp();
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await connect(ctx, out, options());
-    const before = await readFile(join(home, "sepolia", "request.json"), "utf8");
+    const before = await readFile(join(home, "v5", "sepolia", "request.json"), "utf8");
     const refusal = await refusalOf(connect(ctx, out, once({ account: "0xb0b" })));
     expect(refusal.code).toBe("account_changed");
     expect(refusal.next).toContain("outis sync --account 0xb0b");
     expect(await store.loadAccount("sepolia")).toBe(ACCOUNT);
-    expect(await readFile(join(home, "sepolia", "request.json"), "utf8")).toBe(before);
+    expect(await readFile(join(home, "v5", "sepolia", "request.json"), "utf8")).toBe(before);
   });
 
   it("filters what sync finds: a session for the key on a stranger's account is ignored", async () => {
-    const { ctx, out } = setUp();
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await connect(ctx, out, options({ asks: ["send"] }));
     registry.found = [await registration(OTHER, 1001)];
@@ -348,9 +357,11 @@ describe("the account, once known", () => {
   });
 
   it("changes with sync --account, on the user's word, which drops sessions kept on the old one", async () => {
-    const { ctx } = setUp();
+    const { ctx, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await store.saveSessions("sepolia", [{ ...(await registration(ACCOUNT, 1001)), block: 1001 }]);
+    classes.set(OTHER, AGENT_ACCOUNT_CLASS_HASH);
     expect(await sync(ctx, "0xb0b")).toEqual([]);
     expect(await store.loadAccount("sepolia")).toBe(OTHER);
     expect(await store.loadSessions("sepolia")).toEqual([]);
@@ -367,7 +378,8 @@ describe("the account, once known", () => {
 
 describe("with an account and no session", () => {
   it("reads what the account holds, and status names it", async () => {
-    const { ctx, out, results, balanceReads } = setUp({ balances: new Map([[ACCOUNT, 9n * ONE]]) });
+    const { ctx, out, results, balanceReads, classes } = setUp({ balances: new Map([[ACCOUNT, 9n * ONE]]) });
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await balance(ctx, out, []);
     expect(balanceReads).toEqual([ACCOUNT]);
@@ -377,7 +389,8 @@ describe("with an account and no session", () => {
   });
 
   it("refuses to read a budget or to send, and says to ask for permissions with a link", async () => {
-    const { ctx, out } = setUp();
+    const { ctx, out, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     for (const refused of [budget(ctx, out), send(ctx, out, ["1", "STRK", "0x123"])]) {
       const refusal = await refusalOf(refused);
@@ -388,7 +401,8 @@ describe("with an account and no session", () => {
   });
 
   it("reads the account of a session that has ended, for a bot set up before 0.3.0", async () => {
-    const { ctx, out, balanceReads } = setUp();
+    const { ctx, out, balanceReads, classes } = setUp();
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveSessions("sepolia", [{ ...(await registration(ACCOUNT, 1001, { expiresAt: NOW - 1n })), block: 1001 }]);
     await balance(ctx, out, []);
     expect(balanceReads).toEqual([ACCOUNT]);
@@ -405,6 +419,7 @@ describe("with an account and no session", () => {
 describe("a bot's account is the one its sessions are on, for reading and for spending alike", () => {
   it("refuses another --account for a bot set up before 0.3.0, and pins nothing", async () => {
     const { ctx, out, classes } = setUp();
+    classes.set(OTHER, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveSessions("sepolia", [{ ...(await registration(OTHER, 1001)), block: 1001 }]);
     classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await connect(ctx, out, options());
@@ -419,9 +434,11 @@ describe("a bot's account is the one its sessions are on, for reading and for sp
   });
 
   it("never spends in a session kept on another account than the one it reads", async () => {
-    const { ctx, out } = setUp();
+    const { ctx, out, classes } = setUp();
     // Left by an earlier build, or by hand: the account kept is one, and a session is kept on another.
+    classes.set(OTHER, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveSessions("sepolia", [{ ...(await registration(OTHER, 1001)), block: 1001 }]);
+    classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     const { requireAccount, requireSession } = await import("../src/context.ts");
     expect(await requireAccount(ctx)).toBe(ACCOUNT);
@@ -432,5 +449,46 @@ describe("a bot's account is the one its sessions are on, for reading and for sp
   it("says it isn't connected, not that it lacks permissions, where it has no account at all", async () => {
     const { ctx, out } = setUp();
     for (const refused of [budget(ctx, out), send(ctx, out, ["1", "STRK", "0x123"])]) expect((await refusalOf(refused)).code).toBe("not_connected");
+  });
+});
+
+describe("exact approval requests", () => {
+  const action = "STRK:0x123:buy:1:0,0xabc,u256:2";
+  it("accepts a token by address with an exact budget and contract decimals", async () => {
+    const address = 0x123456n;
+    const { ctx, out, results } = setUp({ decimals: new Map([[address, 18n]]) });
+    const action = `0x${address.toString(16)}:0x123:buy:4.7:1,0xabc`;
+    await connect(ctx, out, options({ approvals: [action], limits: [`4.7:0x${address.toString(16)}`] }));
+    const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
+    expect(asked.approvals![0]).toMatchObject({ token: "0x123456", amount: "4700000000000000000" });
+    await expect(connect(ctx, out, options({ approvals: [action], limits: [`4.6:0x${address.toString(16)}`] })))
+      .rejects.toMatchObject({ code: "usage" });
+  });
+  it("uses the same arguments and units at review and execution, and waits for a session", async () => {
+    const { ctx, out, results } = setUp();
+    await connect(ctx, out, options({ approvals: [action], limits: ["1:STRK"] }));
+    const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
+    expect(asked.v).toBe(2);
+    expect(asked.approvals).toEqual([(await parseApproval(ctx, action)).policy]);
+    expect(asked.approvals![0]!.calldata).toEqual(["0x0", "0xabc", "0x2", "0x0"]);
+    expect(asked.methods).toEqual([]);
+    expect((await refusalOf(connect(ctx, out, once({ approvals: [action + "0"], limits: ["1:STRK"] })))).code).toBe("usage");
+  });
+  it("requires the proposed limit and refuses a raw method for the same action", async () => {
+    const { ctx, out } = setUp();
+    for (const more of [{}, { limits: ["0.5:STRK"] }, { limits: ["1:STRK"], methods: ["0x123:buy"] }]) {
+      await expect(connect(ctx, out, options({ approvals: [action], ...more }))).rejects.toMatchObject({ code: "usage" });
+    }
+  });
+  it("allows the mainnet ticket only for its bounded call", async () => {
+    const { ctx, out, results } = setUp();
+    const main = Object.assign(ctx, { chainId: async () => SN_MAIN });
+    const text = "DTICKET:0x123:new_game:1:0,0xabc,0";
+    await expect(connect(main, out, options({ asks: ["send"], limits: ["1:DTICKET"] }))).rejects.toMatchObject({ code: "usage" });
+    await connect(main, out, options({ approvals: [text], limits: ["1:DTICKET"] }));
+    const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
+    expect(asked.approvals![0]!.amount).toBe(ONE.toString());
+    await expect(parseApproval(setUp().ctx, text)).rejects.toThrow();
+    await expect(parseApproval(main, "DTICKET:0x123:approve:1")).rejects.toThrow();
   });
 });

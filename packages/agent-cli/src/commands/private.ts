@@ -8,7 +8,7 @@ import { type Context, ownSessions } from "../context.ts";
 import { nodeHeaders } from "../nodeOrigin.ts";
 import { CliError, type Printer } from "../output.ts";
 import { PoolCheckError, checkAnswer, checkSigned, type Asked, type Signed } from "../poolCheck.ts";
-import { loadKey, loadPoolAccess, savePoolAccess, type PoolAccess, type StoredSession } from "../store.ts";
+import { newestFirst, loadKey, loadPoolAccess, savePoolAccess, type PoolAccess, type StoredSession } from "../store.ts";
 import { FEE_BUDGET_NEXT, act, checkBeforeSending } from "./act.ts";
 import { resolveToken, tokensOf } from "./read.ts";
 
@@ -69,7 +69,7 @@ async function poolSession(ctx: Context): Promise<StoredSession> {
   const now = await ctx.now();
   const live = sessions.filter((s) => s.session.expiresAt >= now);
   if (live.length === 0) throw new CliError("session_expired", "Every session has expired", "Run `outis connect` for a new one");
-  const withPool = live.filter((s) => s.session.pool !== 0n).sort((a, b) => b.block - a.block)[0];
+  const withPool = newestFirst(live).find((s) => s.session.pool !== 0n);
   if (!withPool) throw new CliError("no_pool", "No session here can act in a privacy pool", "Ask the user for a session that can");
   return withPool;
 }

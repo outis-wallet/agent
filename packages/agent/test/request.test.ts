@@ -1,7 +1,7 @@
-import { base64UrlEncode, selector, toHex, utf8 } from "../src/core/index.ts";
+import { SN_MAIN, base64UrlEncode, selector, toHex, utf8 } from "../src/core/index.ts";
 import { typedData } from "starknet";
 import { describe, expect, it } from "vitest";
-import { SessionKey, agentRequestLink, fingerprint, readAgentRequest, type AgentRequest } from "../src/index.ts";
+import { approvalTokens, boundedApprovalCall, methodLeaf, SessionKey, agentRequestLink, fingerprint, readAgentRequest, type AgentRequest } from "../src/index.ts";
 
 const key = SessionKey.generate();
 const game = {
@@ -92,7 +92,7 @@ describe("agent request", () => {
 
   it("refuses what it can't read", () => {
     expect(() => readAgentRequest("#agent=not-base64-json")).toThrow();
-    expect(() => readAgentRequest(fragmentOf({ ...request(), v: 2 }))).toThrow(/version/);
+    expect(() => readAgentRequest(fragmentOf({ ...request(), v: 3 }))).toThrow(/version/);
   });
 
   // starknet.js doesn't escape the separators in a type's names, so a field named for the rest of a
@@ -187,5 +187,44 @@ describe("agent request", () => {
   it("shows the key as eight hex digits", () => {
     expect(fingerprint(0x1234abcdefn)).toBe("0000-0012-34AB-CDEF");
     expect(fingerprint(0xffff_1111_2222_3333_4444n)).toBe("1111-2222-3333-4444");
+  });
+});
+
+describe("transaction-scoped approvals", () => {
+  const policy = { token: "0xb", amount: "5", spender: "0xc", entrypoint: "buy", calldata: ["0xd", "0xe"] };
+  it("matches the Cairo vector, including its full-width selector", () => {
+    const call = boundedApprovalCall(policy);
+    expect(call.to).toBe(0n);
+    expect(call.selector).toBe(0x5c982d2af02add4b6add60587386e9911fcebf5157ac7903e83051ff3175707n);
+    expect(methodLeaf({ contract: call.to, selector: call.selector })).toBeGreaterThan(0n);
+    expect(boundedApprovalCall({ ...policy, calldata: ["0xd", "0xf"] }).selector).not.toBe(call.selector);
+  });
+  const token = toHex(approvalTokens(SN_MAIN)[0]!.address);
+  const approval = { ...policy, token };
+  const valid = {
+    ...request(), chainId: toHex(SN_MAIN), v: 2, approvals: [approval], methods: [], asks: [], messages: [],
+    limits: { spending: [{ token, amount: "5" }], fees: "1", days: 1 },
+  };
+  it("round trips only as v2 with a sufficient bounded budget", () => {
+    expect(readAgentRequest(fragmentOf(valid))).toEqual(valid);
+    for (const patch of [
+      { v: 1 }, { approvals: [] }, { approvals: [approval, approval] }, { limits: undefined },
+      { methods: [{ contract: "0x0", entrypoint: "buy", selector: toHex(selector("buy")) }] },
+      { methods: [{ contract: approval.spender, entrypoint: "buy", selector: toHex(selector("buy")) }] },
+    ]) expect(() => readAgentRequest(fragmentOf({ ...valid, ...patch }))).toThrow();
+  });
+  it("accepts an arbitrary token address only with its matching bounded budget", () => {
+    const other = "0x123456";
+    const changed = { ...valid, approvals: [{ ...approval, token: other }],
+      limits: { ...valid.limits, spending: [{ token: other, amount: "5" }] } };
+    expect(readAgentRequest(fragmentOf(changed))).toEqual(changed);
+    expect(() => readAgentRequest(fragmentOf({ ...changed, limits: valid.limits }))).toThrow();
+  });
+  it("rejects raw approvals and malformed or excessive grants", () => {
+    for (const patch of [
+      { token: "0x1" }, { amount: "6" }, { amount: "0" }, { amount: String(1n << 128n) }, { spender: token },
+      { spender: "0x0" }, { entrypoint: "approve" }, { entrypoint: "setApprovalForAll" }, { calldata: ["-1"] },
+      { calldata: [toHex(1n << 252n)] }, { calldata: Array(129).fill("0x1") },
+    ]) expect(() => readAgentRequest(fragmentOf({ ...valid, approvals: [{ ...approval, ...patch }] }))).toThrow();
   });
 });

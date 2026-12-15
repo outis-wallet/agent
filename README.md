@@ -38,9 +38,10 @@ The wallet's screens and the CLI's checks aren't what stop it. A session allows 
 - **Until it ends.** A session has an expiry, and the user can revoke it at any time. Changing the
   account's owner ends every session too.
 
-The wallet also refuses to approve any session that would grant allowances (`approve`,
-`set_approval_for_all` and their variants), since an allowance would let value leave outside the
-limits.
+Raw allowances and operator grants remain forbidden. Version 0.4.3 supports one
+[transaction-scoped approval](packages/agent-cli/README.md#bounded-approvals) at a time on a new
+agent account using the revised 0.6.0 class. It binds the exact action, clears its allowance in the same transaction
+and charges the greater of the grant and the token's net debit to a lifetime budget.
 
 The worst a leaked or misbehaving session key can do is spend what its session allows, until it
 expires or the user stops it. It can never touch the user's own accounts: an agent account isn't
@@ -108,3 +109,22 @@ Report it privately through GitHub (Security → Report a vulnerability) rather 
 `@outis-wallet/agent` and `@outis-wallet/agent-cli` share one version and are published together, from
 one commit. The CLI holds the library it was built with, so one number names both, and a wallet that
 takes the library at a version works with the CLI of that version.
+
+## Local account and approval checks
+
+Version 0.4.3 recognizes only the bounded-approval build of 0.6.0
+(`0x42334a7b6cd3141a6d228ed4530f05fab1cea29d05f6c3923b3157d35230c9f`).
+The original class is a historical fixture for the same-version upgrade test. Its accounts
+need the previous release for access. Existing funds and sessions remain on their original accounts.
+Build the SDK, including its typed-data dependency, and run `scarb --release build` in a
+sibling checkout named `outis-contracts`. Start a disposable starknet-devnet 0.12.0 on
+127.0.0.1 port 15739 with seed 0. Run the following from the agent checkout with Node 22.
+
+```sh
+node --experimental-strip-types packages/agent/test/devnet-approval.mjs
+```
+
+The test uses local predeployed accounts and generated keys. It deploys the revised class,
+checks that the previous class is refused for both deployment and a same-version upgrade, registers a scoped call, and checks discovery,
+shared spending across direct and relayed execution, and rollback after failed cleanup.
+Set `DEVNET_PORT` to change the local port.

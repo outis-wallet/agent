@@ -82,5 +82,6 @@ export function network(name = process.env.OUTIS_NETWORK ?? rememberedNetwork() 
 
 /** The CLI's own directory: a session key and the sessions found for it, per network. */
 export function home(): string {
-  return process.env.OUTIS_AGENT_HOME ?? join(homedir(), ".config", "outis", "agent");
+  // A separate home keeps the original bot's key, requests and pinned sessions out of this class.
+  return join(process.env.OUTIS_AGENT_HOME ?? join(homedir(), ".config", "outis", "agent"), "v5");
 }

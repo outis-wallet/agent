@@ -301,6 +301,16 @@ export function revokeSessionCall(account: bigint, sessionHash: bigint): Call {
   return { to: account, selector: selector("revoke_session"), calldata: [sessionHash] };
 }
 
+/** Accept the JSON number or string at the boundary, then always hash revision 1 as a string. */
+export function revisionOneMessage(message: TypedData): TypedData {
+  const revision: unknown = message?.domain?.revision;
+  if (revision !== "1" && revision !== 1) throw new Error("Session messages must use SNIP-12 revision 1");
+  if (!message.types || typeof message.types !== "object" || typeof message.primaryType !== "string") {
+    throw new Error("Missing message types or primary type");
+  }
+  return { ...message, domain: { ...message.domain, revision: "1" } };
+}
+
 /** A registered session's signature over SNIP-12 revision 1 typed data, for `is_valid_signature`. */
 export function sessionMessageSignature(args: {
   session: Session;
@@ -309,8 +319,8 @@ export function sessionMessageSignature(args: {
   message: TypedData;
   key: SessionKey;
 }): bigint[] {
-  const { session, chainId, account, message, key } = args;
-  if (message.domain.revision !== "1") throw new Error("Session messages must use SNIP-12 revision 1");
+  const { session, chainId, account, key } = args;
+  const message = revisionOneMessage(args.message);
   if (key.guid !== session.sessionKey) throw new Error("The session key doesn't match the session");
 
   const domainHash = structHash(message.types, "StarknetDomain", message.domain, "1");
