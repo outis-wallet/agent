@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RpcError, SN_MAIN, ETH, STRK, TransactionRevertedError, selector, toHex } from "@outis-wallet/agent/core";
 import { parseApproval } from "../src/commands/approval.ts";
-import { approvalTokens, BOUNDED_APPROVAL_CLASS_HASH, sessionHash, type Session } from "@outis-wallet/agent";
+import { AGENT_ACCOUNT_CLASS_HASH, approvalTokens, BOUNDED_APPROVAL_CLASS_HASH, sessionHash, type Session } from "@outis-wallet/agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 // Only a refusal means "not sent". A send's answer can be lost in three places: as the transaction is
@@ -48,6 +48,7 @@ afterEach(async () => {
 async function setUp() {
   const key = await store.ensureKey("sepolia");
   const session: Session = {
+    policyVersion: 2,
     expiresAt: NOW + 7n * 86400n,
     allowedMethods: [{ contract: STRK.address, selector: selector("transfer") }],
     allowedMessages: [],
@@ -72,7 +73,7 @@ async function setUp() {
     estimateFails: undefined as string | undefined,
     revoked: new Set<bigint>(),
     unregistered: new Set<bigint>(),
-    accountClass: BOUNDED_APPROVAL_CLASS_HASH,
+    accountClass: AGENT_ACCOUNT_CLASS_HASH as bigint,
     status: { finality_status: "RECEIVED" } as { finality_status: string } | undefined,
     results: [] as Record<string, unknown>[],
   };
@@ -83,6 +84,7 @@ async function setUp() {
     async call(_to: bigint, entry: bigint, calldata: bigint[]) {
       if (entry === selector("is_session_registered")) return [node.unregistered.has(calldata[0]!) ? 0n : 1n];
       if (entry === selector("is_session_revoked")) return [node.revoked.has(calldata[0]!) ? 1n : 0n];
+      if (entry === selector("allowance")) return [0n, 0n];
       if (entry === selector("balance_of")) return [100n * ONE, 0n];
       if (entry === selector("get_session_fees") && node.received && node.readsFailAfterReceipt) throw node.readsFailAfterReceipt();
       if (entry === selector("get_session_spending") || entry === selector("get_session_fees")) return [0n, 0n, 0n];
@@ -305,6 +307,22 @@ describe("session selection before submission", () => {
     expect(node.results[0]!.session).toBe(toHex(original));
     expect(node.sent).toHaveLength(1);
   });
+  it("never falls back from pinned sends and aggregates raw multicalls before submission", async () => {
+    const {node,ctx,out,extra,original} = await setUp();
+    node.accountClass = AGENT_ACCOUNT_CLASS_HASH;
+    const hash = await extra({policyVersion: 2, spendingLimits: [{token: STRK.address, amount: 10n, period: 0n}]});
+    const pin = (sessionHash: bigint) => ({ ...ctx as import("../src/context.ts").Context, sessionHash });
+    const pay = (hash: bigint) => send(pin(hash), out, ["1", "STRK", toHex(RECIPIENT)]);
+    await expect(pay(hash)).rejects.toMatchObject({code: "over_budget"});
+    await expect(pay(0x999n)).rejects.toMatchObject({code: "no_session"});
+    const call = { contract: toHex(STRK.address), entrypoint: "transfer", calldata: ["0x1", "6", "0"] };
+    const file = join(home, "batch.json");
+    await writeFile(file, JSON.stringify([call,call]));
+    await expect(execute(pin(hash), out, [], file)).rejects.toMatchObject({code: "over_budget"});
+    expect(node.sent).toHaveLength(0);
+    await pay(original);
+    expect(node.results[0]!.session).toBe(toHex(original));
+  });
   it("does not combine sessions or try another one after a lost answer", async () => {
     const { node, pay, ctx, out, extra } = await setUp();
     await extra({ allowedMethods: [{ contract: 0x123n, selector: selector("play") }] });
@@ -356,12 +374,12 @@ describe("session selection before submission", () => {
 
   it("simulates a partial fill below the grant and explains allowance refusals before submitting", async () => {
     const { node, ctx, out, extra } = await setUp();
-    node.accountClass = BOUNDED_APPROVAL_CLASS_HASH;
+    node.accountClass = AGENT_ACCOUNT_CLASS_HASH;
     const action = "STRK:0x123:buy:101:0,0xabc,0";
     const { call } = await parseApproval(ctx, action);
     const allowedMethods = [{ contract: call.to, selector: call.selector }];
     const hash = await extra({ allowedMethods, spendingLimits: [{ token: STRK.address, amount: 200n * ONE, period: 0n }] });
-    await extra({ allowedMethods, spendingLimits: [{ token: STRK.address, amount: 200n * ONE, period: 60n }] });
+    await extra({ policyVersion: 1, allowedMethods, spendingLimits: [{ token: STRK.address, amount: 200n * ONE, period: 60n }] });
     const run = () => execute(ctx, out, [], undefined, [action]);
     await expect(execute(ctx, out, ["0x123", "buy"], undefined, [action])).rejects.toMatchObject({ code: "usage" });
     await expect(execute(ctx, out, [], "calls.json", [action])).rejects.toMatchObject({ code: "usage" });
@@ -383,8 +401,8 @@ describe("session selection before submission", () => {
   it("rejects a cached ordinary session on the retired class before reading budgets or sending", async () => {
     const { node, ctx, out, pay } = await setUp();
     node.accountClass = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;
-    await expect(budget(ctx, out)).rejects.toThrow(/bounded-approval build/);
-    await expect(pay()).rejects.toThrow(/bounded-approval build/);
+    await expect(budget(ctx, out)).rejects.toThrow(/supported Outis agent class/);
+    await expect(pay()).rejects.toThrow(/supported Outis agent class/);
     expect(node.sent).toHaveLength(0);
   });
 
@@ -395,8 +413,8 @@ describe("session selection before submission", () => {
     const hash = await extra({ allowedMethods: [{ contract: call.to, selector: call.selector }] });
     const run = (args: string[]) => execute(ctx, out, [], undefined, args);
     node.accountClass = 0x06293278dc3f66a666340d3c3ad633003b362c427d1ff2f6221f74d7f61d40b6n;
-    await expect(run([action])).rejects.toThrow(/bounded-approval build/);
-    node.accountClass = BOUNDED_APPROVAL_CLASS_HASH;
+    await expect(run([action])).rejects.toThrow(/supported Outis agent class/);
+    node.accountClass = AGENT_ACCOUNT_CLASS_HASH;
     await expect(run([action, action])).rejects.toMatchObject({ code: "usage" });
     await expect(run([action.replace("abc", "def")])).rejects.toMatchObject({ code: "method_not_allowed" });
     expect(node.sent).toHaveLength(0);
@@ -404,4 +422,13 @@ describe("session selection before submission", () => {
     expect(node.sent).toHaveLength(1);
     expect(node.results[0]!.session).toBe(toHex(hash));
   });
+});
+
+it("requires a fresh session and a current account even with a cached session", async () => {
+  const { ctx, out, node, extra, pay } = await setUp();
+  const old = await extra({ policyVersion: 1 });
+  await expect(send({ ...ctx, sessionHash: old }, out, ["1", "STRK", toHex(RECIPIENT)])).rejects.toThrow(/fresh approval/);
+  node.accountClass = BOUNDED_APPROVAL_CLASS_HASH;
+  await expect(pay()).rejects.toThrow(/0.6.1/);
+  expect(node.sent).toHaveLength(0);
 });

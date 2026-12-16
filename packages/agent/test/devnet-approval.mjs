@@ -57,7 +57,7 @@ async function deploy(classHash) {
   const { r, s } = ec.starkCurve.sign(toHex(prepared.hash), owner);
   await rpc.waitForTransaction(await submitAgentDeploy(rpc, prepared, { signer, r, s }));
   assert.equal(await rpc.classHashAt(accountAddress), classHash);
-  assert.deepEqual(await rpc.call(accountAddress, selector("get_version")), [0n, 6n, 0n]);
+  assert.deepEqual(await rpc.call(accountAddress, selector("get_version")), [0n, 6n, 1n]);
   return accountAddress;
 }
 await assert.rejects(prepareAgentDeploy(rpc, { owner: signer, chainId, classHash: ORIGINAL_AGENT_CLASS_HASH }), /Unsupported agent class/);
@@ -67,7 +67,7 @@ const account = new Account({ provider, address, signer: new Owner(owner), cairo
 await assert.rejects(account.execute([{ contractAddress: address, entrypoint: "upgrade", calldata: [oldClass, "0x0"] }]),
   (error) => String(error.message).includes("outis/downgrade-not-allowed"));
 assert.equal(await rpc.classHashAt(sender), AGENT_ACCOUNT_CLASS_HASH);
-console.log("PASS only the bounded-approval class deploys and a same-version upgrade is refused");
+console.log("PASS the quota class deploys and a downgrade is refused");
 const key = SessionKey.generate();
 const recipient = BigInt(stark.randomAddress());
 const call = (entry, args = []) => rpc.call(sender, selector(entry), args);
@@ -77,12 +77,13 @@ async function self(entrypoint, calldata) {
 }
 async function register(action, metadata, token = STRK.address, budget = 10n) {
   const session = {
+    policyVersion: 2,
     expiresAt: BigInt(Math.floor(Date.now() / 1000) + 86400), metadata, sessionKey: key.guid, pool: 0n,
     allowedMethods: [{ contract: action.to, selector: action.selector }], allowedMessages: [],
     spendingLimits: [{ token, amount: budget, period: 0n }],
     feeLimit: { amount: 5n * 10n ** 18n, period: 0n },
   };
-  await self("register_session", registerSessionCall(sender, session).calldata);
+  await self("register_session_v2", registerSessionCall(sender, session).calldata);
   const id = sessionHash(session, chainId, sender);
   assert.deepEqual(await call("is_session_registered", [id]), [1n]);
   return {

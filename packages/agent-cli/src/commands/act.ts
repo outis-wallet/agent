@@ -12,7 +12,7 @@ import {
   type Call,
   type Token,
 } from "@outis-wallet/agent/core";
-import { MethodNotAllowedError, prepareSessionInvoke, sessionProofs, submitSessionInvoke } from "@outis-wallet/agent";
+import { validBoundedApproval, isOpenAccess, UNSUPPORTED_SESSION_METHODS, MethodNotAllowedError, prepareSessionInvoke, sessionProofs, submitSessionInvoke } from "@outis-wallet/agent";
 import type { TransactionProof } from "@outis-wallet/agent/core";
 import { parseCalldata } from "../calldata.ts";
 import { type Context, selectSession, checkRegistration } from "../context.ts";
@@ -34,6 +34,8 @@ export const FEE_BUDGET_NEXT = "Run `outis budget`. Where it shows no reset, the
 
 /** Maps a contract's refusal (from an estimate or a receipt) to the CLI's error codes. */
 function explain(reason: string): CliError {
+  if (reason.includes("session/transfer-failed")) return new CliError("reverted", "The token transfer did not return true. Execution reverted.");
+  if (/session\/(invalid-transfer|unsupported-transfer)/.test(reason)) return new CliError("method_not_allowed", "Use transfer with an address and a u256 amount.");
   if (reason.includes("session/existing-allowance")) return new CliError("reverted", "This spender already has an allowance. The owner must review it before a bounded call.");
   if (/session\/(revoke-failed|residual-allowance)/.test(reason)) return new CliError("reverted", "The token did not clear its allowance. The bounded call reverted.");
   if (/session\/(approve-failed|bad-allowance)/.test(reason)) return new CliError("reverted", "The token did not grant the exact requested allowance.");
@@ -58,11 +60,50 @@ function reasonOf(error: unknown): string | undefined {
   return undefined;
 }
 
+export function unsupportedOpenMethod(): CliError {
+  return new CliError("method_not_allowed", "Open access still blocks self-calls, raw approvals, invalid grants, operator permissions and unsupported transfers.",
+    "Use a standalone --approval for a bounded operation or send for a standard ERC-20 transfer.");
+}
+
 async function spendingLeft(ctx: Context, stored: StoredSession, token: bigint, now: bigint) {
   const limit = stored.session.spendingLimits.find((l) => l.token === token);
   if (!limit) return undefined;
   const [periodStart = 0n, low = 0n, high = 0n] = await ctx.rpc.call(stored.account, selector("get_session_spending"), [stored.hash, token]);
   return remaining(limit, { periodStart, spent: low + (high << 128n) }, now);
+}
+
+/** Shared by direct execution and outside signing. Only execution on chain reserves quota. */
+export async function checkQuota(ctx: Context, stored: StoredSession, calls: Call[], now: bigint): Promise<void> {
+  if (stored.session.policyVersion !== 2) throw new CliError("session_expired", "Request a fresh approval");
+  const charges = new Map<bigint, bigint>();
+  for (const call of calls) {
+    if (call.to === stored.account) throw new CliError("method_not_allowed", "Sessions cannot call their own account");
+    const grant = call.to === 0n;
+    if (!grant && call.selector !== selector("transfer")) {
+      if ([...UNSUPPORTED_SESSION_METHODS].some(name => selector(name) === call.selector)) throw new CliError("method_not_allowed", "Unsupported session method");
+      continue;
+    }
+    const data = call.calldata;
+    const token = grant ? data[1]! : call.to;
+    const low = data[grant ? 2 : 1]!;
+    const high = data[grant ? 3 : 2]!;
+    if ((grant ? calls.length !== 1 || data.length < 7 : data.length !== 3) || [low, high].some(v => v < 0n || v >= 1n << 128n)) {
+      throw new CliError("usage", "Use a standalone bounded call or an ERC-20 transfer with recipient and two u128 limbs");
+    }
+    if (grant && !validBoundedApproval(call, stored.account)) {
+      throw new CliError("method_not_allowed", "Invalid bounded approval. Use a single --approval with an external token and spender.");
+    }
+    charges.set(token, (charges.get(token) ?? 0n) + low + (high << 128n));
+  }
+  for (const [token, amount] of charges) {
+    const left = await spendingLeft(ctx, stored, token, now);
+    if (!left || !stored.session.spendingLimits.some(l => l.token === token && l.amount > 0n) || amount > left.left) throw new CliError("over_budget", `Approval & Send Limit exceeded for ${toHex(token)}`);
+  }
+  const grant = calls[0];
+  if (grant?.to === 0n) {
+    const allowance = await ctx.rpc.call(grant.calldata[1]!, selector("allowance"), [stored.account, grant.calldata[4]!]);
+    if (allowance.length !== 2 || allowance.some(v => v !== 0n)) throw explain("session/existing-allowance");
+  }
 }
 
 async function feesLeft(ctx: Context, stored: StoredSession, now: bigint) {
@@ -80,28 +121,19 @@ const strkAmount = (amount: bigint) => formatAmount(amount, 18, 18);
 export async function checkBeforeSending(ctx: Context, stored: StoredSession, calls: Call[], outgoing: { token: Token; amount: bigint }[]): Promise<void> {
   const now = await ctx.now();
   try {
-    sessionProofs(stored.session, calls);
+    sessionProofs(stored.session, calls, stored.account);
   } catch (error) {
-    if (error instanceof MethodNotAllowedError) throw explain("session/invalid-call");
+    if (error instanceof MethodNotAllowedError) {
+      if (isOpenAccess(stored.session.allowedMethods)) throw unsupportedOpenMethod();
+      throw explain("session/invalid-call");
+    }
     throw error;
   }
   if (stored.session.expiresAt < now + HOUR) throw explain("session/expiring");
   if (stored.session.feeLimit.amount === 0n) throw explain("session/no-transactions");
+  await checkQuota(ctx, stored, calls, now);
   const scoped = calls.some((c) => c.to === 0n);
   for (const { token, amount } of outgoing) {
-    if (scoped && !stored.session.spendingLimits.some((l) => l.token === token.address && l.period === 0n)) {
-      throw new CliError("over_budget", "A bounded approval requires a lifetime budget for the token");
-    }
-    const left = await spendingLeft(ctx, stored, token.address, now);
-    if (left && amount > left.left) {
-      throw new CliError("over_budget", "Over the session's spending limit", "Run `outis budget`, or ask the user for more", {
-        token: toHex(token.address),
-        symbol: token.symbol,
-        left: formatAmount(left.left, token.decimals, token.decimals),
-        leftRaw: left.left,
-        resetsAt: left.resetsAt === undefined ? null : Number(left.resetsAt),
-      });
-    }
     // A scoped grant is a cap. Simulation checks the actual debit, even for partial fills.
     if (scoped) continue;
     const held = await balanceOf(ctx.rpc, token, stored.account);
@@ -319,17 +351,19 @@ async function sendLocked(
     .then(async () => (await feesLeft(ctx, stored, await ctx.now())).left)
     .catch(() => undefined);
   const fee = BigInt(receipt.actual_fee?.amount ?? 0);
+  const access = isOpenAccess(stored.session.allowedMethods) ? "open" : "restricted";
   // amounts in whole STRK; what the fee budget was charged is the most the transaction could cost
   out.result(
     {
       transaction: toHex(transactionHash),
       account: toHex(stored.account),
       session: toHex(stored.hash),
+      access,
       fee: strkAmount(fee),
       feeCharged: strkAmount(prepared.fee.max),
       feesLeft: feesAfter === undefined ? null : strkAmount(feesAfter),
     },
-    [`${summary}: ${toHex(transactionHash)}`, `fee ${formatAmount(fee, 18)} STRK${feesAfter === undefined ? "" : `, ${formatAmount(feesAfter, 18)} STRK left for fees`}`],
+    [`${summary}: ${toHex(transactionHash)}`, `${access} session ${toHex(stored.hash)}`, `fee ${formatAmount(fee, 18)} STRK${feesAfter === undefined ? "" : `, ${formatAmount(feesAfter, 18)} STRK left for fees`}`],
   );
   return { feeMax: prepared.fee.max };
 }
@@ -386,7 +420,7 @@ function callFrom(entry: unknown, where: string): Call {
 }
 
 /** What a file (or stdin, "-") holds, read as JSON. */
-async function readJson(source: string): Promise<unknown> {
+export async function readJson(source: string): Promise<unknown> {
   let text: string;
   try {
     if (source === "-") {

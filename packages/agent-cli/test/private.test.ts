@@ -80,6 +80,7 @@ type Node = { spendingLimit?: bigint; spent?: bigint; allowance?: bigint; poolFe
 async function setUp(node: Node = {}, session: Partial<Session> = {}, others: (key: bigint) => { session: Session; block: number }[] = () => []) {
   const key = await store.ensureKey("sepolia");
   const full: Session = {
+    policyVersion: 2,
     expiresAt: NOW + 30n * 86400n,
     allowedMethods: [{ contract: POOL, selector: APPLY_ACTIONS }],
     allowedMessages: [],
@@ -100,6 +101,7 @@ async function setUp(node: Node = {}, session: Partial<Session> = {}, others: (k
   const rpc = {
     classHashAt: async () => AGENT_ACCOUNT_CLASS_HASH,
     async call(_to: bigint, entry: bigint) {
+      if (entry === selector("is_session_registered")) return [1n];
       if (entry === selector("get_fee_amount")) return [node.poolFee ?? 0n];
       if (entry === selector("allowance")) return u256(node.allowance ?? 1000n * ONE);
       if (entry === selector("get_session_spending")) return [1n, ...u256(node.spent ?? 0n)];
@@ -297,7 +299,6 @@ describe("nothing is signed for an action the CLI is going to refuse", () => {
     ["the session doesn't list the pool's apply_actions", {}, { allowedMethods: [] }, "method_not_allowed"],
     ["the account doesn't hold the pool's fee", { poolFee: 2n * ONE, strkBalance: ONE }, {}, "out_of_gas"],
     ["the pool's fee is over what the user allowed the pool", { poolFee: 2n * ONE, allowance: ONE }, {}, "over_allowance"],
-    ["the pool's fee is over what is left of the session's STRK limit, which counts it", { poolFee: 2n * ONE, spendingLimit: 10n * ONE, spent: 9n * ONE }, {}, "over_budget"],
     ["the viewing key kept isn't the one the pool has for the account now", { registered: 0x1234n }, {}, "pool_not_set_up"],
     ["the prover kept with the key is reached over plain http on another machine", { prover: "http://prover.example/" }, {}, "pool_not_set_up"],
   ] as const)("when %s", async (_, node, session, code) => {
@@ -315,6 +316,14 @@ describe("nothing is signed for an action the CLI is going to refuse", () => {
     expect((await refusalOf(withdraw(ctx, out, ["1", "STRK", recipient]))).code).toBe("usage");
     expect(sdk.executed).toBe(0);
   });
+});
+
+it("charges owner-authorized pool pulls independently of the direct send quota", async () => {
+  const { ctx, out, sent } = await setUp({ poolFee: 2n * ONE, spendingLimit: 10n * ONE, spent: 9n * ONE });
+  sdk.builds = toSign(SEND);
+  sdk.answers = () => proven(SENT);
+  await privateSend(ctx, out, ["1", "STRK", toHex(FRIEND)]);
+  expect(sent).toHaveLength(1);
 });
 
 describe("the fee of a private action, known only after its proof", () => {
@@ -388,7 +397,7 @@ describe("after the session key signed", () => {
 
 describe("the session the private commands act in", () => {
   it("is the newest one that names a pool, not a newer ordinary one", async () => {
-    const ordinary = (guid: bigint): Session => ({ expiresAt: NOW + 86400n, allowedMethods: [], allowedMessages: [], spendingLimits: [], feeLimit: { amount: ONE, period: 0n }, metadata: "ordinary", sessionKey: guid, pool: 0n });
+    const ordinary = (guid: bigint): Session => ({ policyVersion: 2, expiresAt: NOW + 86400n, allowedMethods: [], allowedMessages: [], spendingLimits: [], feeLimit: { amount: ONE, period: 0n }, metadata: "ordinary", sessionKey: guid, pool: 0n });
     const { ctx, out, sent, results, hashes } = await setUp({}, {}, (guid) => [{ session: ordinary(guid), block: 9 }]);
     await privateStatus(ctx, out);
     expect(results[0]!.session).toBe(toHex(hashes[0]!));
@@ -475,7 +484,9 @@ describe("a session for the bot's key on an account that isn't the user's", () =
   async function paired() {
     const made = await setUp();
     const [mine] = await store.loadSessions("sepolia");
-    await store.saveRequest("sepolia", { metadata: mine!.session.metadata, fromBlock: 1 });
+    await store.saveRequest("sepolia", { metadata: mine!.session.metadata, fromBlock: 1,
+      request: { v: 3, chainId: toHex(CHAIN_ID), guid: toHex(mine!.session.sessionKey), pubkey: toHex((await store.ensureKey("sepolia")).signer.pubkey),
+        metadata: mine!.session.metadata, name: "test", asks: ["send"], methods: [], messages: [] } });
     await store.saveSessions("sepolia", []);
     const event = (account: bigint, block: number, pool: bigint) => {
       const session = { ...mine!.session, pool };
@@ -517,7 +528,9 @@ describe("a session for the bot's key on an account that isn't the user's", () =
     const { ctx } = await paired();
     await sync(ctx, toHex(ACCOUNT));
     const [mine] = await store.loadSessions("sepolia");
-    await store.saveRequest("sepolia", { metadata: mine!.session.metadata, fromBlock: 1 });
+    await store.saveRequest("sepolia", { metadata: mine!.session.metadata, fromBlock: 1,
+      request: { v: 3, chainId: toHex(CHAIN_ID), guid: toHex(mine!.session.sessionKey), pubkey: toHex((await store.ensureKey("sepolia")).signer.pubkey),
+        metadata: mine!.session.metadata, name: "test", asks: ["send"], methods: [], messages: [] } });
     (ctx as unknown as { rpc: Record<string, unknown> }).rpc.request = async () => ({
       events: [{ from_address: toHex(STRANGER), keys: [toHex(selector("SessionRegistered")), toHex(mine!.session.sessionKey)], data: [sessionHash(mine!.session, CHAIN_ID, STRANGER), ...registerSessionCall(STRANGER, mine!.session).calldata].map(toHex), transaction_hash: "0x2", block_number: 9 }],
     });

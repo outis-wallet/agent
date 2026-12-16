@@ -4,9 +4,11 @@ import { SN_MAIN, selector, toHex, u256ToFelts, type Call, type Token } from "./
 const DOMAIN = BigInt(shortString.encodeShortString("outis/approval/v1"));
 const FIELD = (1n << 251n) + 17n * (1n << 192n) + 1n;
 const MAX_AMOUNT = (1n << 128n) - 1n;
-const FORBIDDEN = new Set([
+export const UNSUPPORTED_SESSION_METHODS = new Set([
+  "permit", "approveAndCall", "approve_and_call", "authorizeOperator", "authorize_operator", "decreaseAllowance", "decrease_allowance",
+  "transferAndCall", "transfer_and_call", "safeTransfer", "safe_transfer", "batchTransfer", "batch_transfer",
   "approve", "increase_allowance", "increaseAllowance", "set_approval_for_all", "setApprovalForAll",
-  "transfer", "transfer_from", "transferFrom", "safe_transfer_from", "safeTransferFrom",
+  "transfer_from", "transferFrom", "safe_transfer_from", "safeTransferFrom",
   "safe_batch_transfer_from", "safeBatchTransferFrom",
 ]);
 
@@ -39,7 +41,7 @@ export function boundedApprovalCall(policy: RequestedApproval): Call {
   const token = address(policy.token);
   const spender = address(policy.spender);
   if (token === spender || typeof policy.entrypoint !== "string" ||
-      !/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(policy.entrypoint) || FORBIDDEN.has(policy.entrypoint)) {
+      !/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(policy.entrypoint) || policy.entrypoint === "transfer" || UNSUPPORTED_SESSION_METHODS.has(policy.entrypoint)) {
     throw new Error("invalid approval action");
   }
   if (typeof policy.amount !== "string" || !/^[1-9][0-9]{0,38}$/.test(policy.amount) || BigInt(policy.amount) > MAX_AMOUNT) {
@@ -52,6 +54,22 @@ export function boundedApprovalCall(policy: RequestedApproval): Call {
   });
   const calldata = [DOMAIN, token, ...u256ToFelts(BigInt(policy.amount)), spender, selector(policy.entrypoint), BigInt(args.length), ...args];
   return { to: 0n, selector: BigInt(hash.computePoseidonHashOnElements(calldata)), calldata };
+}
+
+/** Validate an already encoded operation before signing, including the inner action.
+ * The account independently checks the same payload and the remaining on-chain quota.
+ */
+export function validBoundedApproval(call: Call, account?: bigint): boolean {
+  const data = call.calldata;
+  if (call.to !== 0n || data.length < 7 || data.some(v => v < 0n || v >= FIELD)) return false;
+  const [tag, token, low, high, spender, method, count] = data as [bigint, bigint, bigint, bigint, bigint, bigint, bigint, ...bigint[]];
+  return tag === DOMAIN && count === BigInt(data.length - 7) &&
+    token > 0n && token < 1n << 251n && token !== account &&
+    spender > 0n && spender < 1n << 251n && spender !== account && spender !== token &&
+    low <= MAX_AMOUNT && high <= MAX_AMOUNT && (low !== 0n || high !== 0n) &&
+    (low !== MAX_AMOUNT || high !== MAX_AMOUNT) &&
+    method !== selector("transfer") && ![...UNSUPPORTED_SESSION_METHODS].some(name => selector(name) === method) &&
+    call.selector === BigInt(hash.computePoseidonHashOnElements(data));
 }
 
 /** Recompute the commitment instead of accepting a supplied digest. */

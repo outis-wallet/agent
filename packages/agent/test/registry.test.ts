@@ -1,14 +1,15 @@
 import { Rpc, selector, toHex } from "../src/core/index.ts";
 import { describe, expect, it, vi } from "vitest";
-import { agentDeploymentClass, prepareAgentDeploy, submitAgentDeploy, AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata, decodeRegistrationData, findRegisteredSessions, registerSessionCall, serializeSession, sessionHash, type Session } from "../src/index.ts";
+import { OPEN_ACCESS, agentUpgradeCall, registeredPolicy, BOUNDED_APPROVAL_CLASS_HASH, agentDeploymentClass, prepareAgentDeploy, submitAgentDeploy, AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata, decodeRegistrationData, findRegisteredSessions, registerSessionCall, serializeSession, sessionHash, type Session } from "../src/index.ts";
 
 const chainId = 0x534e5f5345504f4c4941n;
 const account = 0x123n;
 const session: Session = {
+  policyVersion: 2,
   expiresAt: 1900000000n,
   allowedMethods: [{ contract: 0x456n, selector: selector("transfer") }],
   allowedMessages: [{ domainHash: 1n, typeHash: 2n }],
-  spendingLimits: [{ token: 0x456n, amount: (1n << 128n) + 5n, period: 86400n }],
+  spendingLimits: [{ token: 0x456n, amount: (1n << 128n) + 5n, period: 0n }],
   feeLimit: { amount: 1000n, period: 86400n },
   metadata: '{"agent":"registry test"}',
   sessionKey: 0xabcn,
@@ -130,7 +131,7 @@ describe("a registration's data, as the indexer serves it", () => {
 });
 
 
-describe("the bounded-approval 0.6.0 class", () => {
+describe("agent deployment classes", () => {
   it("keeps the derivation, estimate and submission on the same deployment class", async () => {
     const owner = { pubkey: 0x1234n };
     const seen: string[] = [];
@@ -156,4 +157,45 @@ describe("the bounded-approval 0.6.0 class", () => {
     expect(seen.map(BigInt)).toEqual([AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_CLASS_HASH]);
     expect(agentDeploymentClass(owner, 1n)).toBeUndefined();
   });
+});
+
+it("distinguishes the policy from the same event data and enforces the deployment class", async () => {
+  const { rpc, event, classHash } = fixture();
+  expect(registeredPolicy(decodeRegistrationData(event.data.map(BigInt))!, chainId, account)).toBe(2);
+  const legacy = { ...session, policyVersion: 1 as const, spendingLimits: session.spendingLimits.map(l => ({...l, period: 0n})) };
+  const quota = { ...legacy, policyVersion: 2 as const };
+  const hash = sessionHash(quota, chainId, account);
+  expect(hash).not.toBe(sessionHash(legacy, chainId, account));
+  expect(registerSessionCall(account, quota).selector).toBe(selector("register_session_v2"));
+  expect(() => registerSessionCall(account, legacy)).toThrow(/Legacy/);
+  expect(() => sessionHash({ ...session, spendingLimits: session.spendingLimits.map(l => ({...l, period: 60n})) }, chainId, account)).toThrow(/lifetime/);
+  event.data = [hash, ...registerSessionCall(account, quota).calldata].map(toHex);
+  const indexed = decodeRegistrationData(event.data.map(BigInt))!;
+  expect(registeredPolicy(indexed, chainId, account)).toBe(2);
+  expect(registeredPolicy(indexed, chainId, account+1n)).toBeUndefined();
+  expect((await findRegisteredSessions(rpc, args))[0]?.session).toEqual(quota);
+  classHash.mockResolvedValue(BOUNDED_APPROVAL_CLASS_HASH);
+  expect(await findRegisteredSessions(rpc, args)).toEqual([]);
+});
+
+it("preserves historical derivation and pins the owner upgrade to the expected class", () => {
+  const owner = { pubkey: 0x1234n };
+  const old = agentAccountAddress(owner, undefined, BOUNDED_APPROVAL_CLASS_HASH);
+  expect(agentDeploymentClass(owner, old)).toBe(BOUNDED_APPROVAL_CLASS_HASH);
+  expect(agentUpgradeCall(old, BOUNDED_APPROVAL_CLASS_HASH)).toEqual({
+    to: old, selector: selector("upgrade"), calldata: [AGENT_ACCOUNT_CLASS_HASH, 0n],
+  });
+  for (const hash of [undefined, 1n, AGENT_ACCOUNT_CLASS_HASH]) expect(() => agentUpgradeCall(old, hash)).toThrow(/Unsupported/);
+});
+
+it("recovers Open access from registration data and verifies its root", () => {
+  const open = { ...session, allowedMethods: [OPEN_ACCESS] };
+  const event = [sessionHash(open, chainId, account), ...registerSessionCall(account, open).calldata];
+  const restored = decodeRegistrationData(event)!;
+  expect(restored.allowedMethods).toEqual([OPEN_ACCESS]);
+  expect(registeredPolicy(restored, chainId, account)).toBe(2);
+  expect(registeredPolicy(restored, chainId, account + 1n)).toBeUndefined();
+  expect(registeredPolicy({ ...restored, hash: identity }, chainId, account)).toBeUndefined();
+  event[encodedLength + 3] = selector("transfer");
+  expect(decodeRegistrationData(event)).toBeUndefined();
 });

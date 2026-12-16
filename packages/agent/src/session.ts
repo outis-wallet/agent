@@ -8,6 +8,7 @@ import {
   type Signer,
   type SignerSignature,
 } from "./core/index.ts";
+import { UNSUPPORTED_SESSION_METHODS, validBoundedApproval } from "./approval.ts";
 import { encodeValue, structHash, structValues, typedDataHash } from "@outis-wallet/typed-data";
 import { ec, hash, merkle, shortString, type TypedData } from "starknet";
 
@@ -20,10 +21,17 @@ import { ec, hash, merkle, shortString, type TypedData } from "starknet";
 
 /** First felt of every session signature. The account's own signature paths refuse anything that starts with it. */
 export const SESSION_MAGIC = BigInt(shortString.encodeShortString("session"));
-/**
- * Second felt of a session signature: what it is for. The account reads the kind where it expects one
- * and refuses another's, so a signature made for one use never passes for another.
- */
+/** Legacy sessions can be inspected for history, never reissued or signed. */
+function requireCurrentPolicy(session: Session): void {
+  if (session.policyVersion !== 2) throw new Error("Legacy session. Request a fresh approval with the current CLI.");
+}
+
+function signaturePrefix(session: Session): bigint[] {
+  requireCurrentPolicy(session);
+  return [SESSION_MAGIC, BigInt(shortString.encodeShortString("v2"))];
+}
+
+/** Third felt of a session signature, following the magic and version. */
 export const SESSION_KIND = {
   /** A transaction of the account, or an outside execution. */
   transaction: BigInt(shortString.encodeShortString("transaction")),
@@ -113,6 +121,8 @@ export type SpendingLimit = { token: bigint; amount: bigint; period: bigint };
 export type FeeLimit = { amount: bigint; period: bigint };
 
 export type Session = {
+  /** Absent on legacy balance sessions. Version 2 counts nominal grants and direct transfers for life. */
+  policyVersion?: 1 | 2;
   /** Unix seconds; the session works up to and including this time, its transactions until an hour before. */
   expiresAt: bigint;
   allowedMethods: AllowedMethod[];
@@ -129,8 +139,7 @@ export type Session = {
   /**
    * The STRK20 privacy pool the session may authorize the account's private actions in, 0 for none.
    * Any action there, with no limit inside the pool. What can enter the pool from the account's public
-   * balance is the allowance the owner gave the pool. The spending limits count it only where the
-   * account itself sends the action, as they count anything that leaves in its own transactions.
+   * balance is the allowance the owner gave the pool. The v2 quota does not meter withdrawals via that allowance.
    */
   pool: bigint;
 };
@@ -139,7 +148,19 @@ function assertFits(value: bigint, max: bigint, what: string): void {
   if (value < 0n || value > max) throw new RangeError(`${what} is out of range`);
 }
 
+/** One reserved leaf. A missing list, an empty root or an ordinary approval never implies Open. */
+export const OPEN_ACCESS = Object.freeze({ contract: 0n, selector: BigInt(shortString.encodeShortString("outis/open/v1")) });
+const openMarker = (m: AllowedMethod) => m.contract === OPEN_ACCESS.contract && m.selector === OPEN_ACCESS.selector;
+
+export function isOpenAccess(methods: readonly AllowedMethod[]): boolean {
+  return methods.length === 1 && openMarker(methods[0]!);
+}
+
 function assertValid(session: Session): void {
+  if (session.allowedMethods.some(openMarker) && (!isOpenAccess(session.allowedMethods) || session.policyVersion !== 2)) {
+    throw new Error("Open access must be the only method on a policy 2 session");
+  }
+  if (session.policyVersion !== undefined && session.policyVersion !== 1 && session.policyVersion !== 2) throw new Error("Unknown session policy");
   assertFits(session.expiresAt, MAX_U64, "The expiry");
   const methods = new Set(session.allowedMethods.map(methodLeaf));
   if (methods.size !== session.allowedMethods.length) throw new Error("A session lists a method twice");
@@ -152,6 +173,7 @@ function assertValid(session: Session): void {
   const tokens = new Set(session.spendingLimits.map((limit) => limit.token));
   if (tokens.size !== session.spendingLimits.length) throw new Error("A session limits a token twice");
   for (const limit of session.spendingLimits) {
+    if (session.policyVersion === 2 && limit.period !== 0n) throw new Error("Approval & Send Limits are lifetime totals");
     assertFits(limit.period, MAX_U64, "A spending period");
     u256ToFelts(limit.amount);
   }
@@ -160,15 +182,15 @@ function assertValid(session: Session): void {
 }
 
 /**
- * The typed data that defines the session's identity. The domain's version is the short string '1'
- * (0x31), which is what the contract uses: starknet.js reads a bare "1" as the number 1, so it is passed encoded.
+ * The typed data that defines the session's identity. The domain's version is the short string '1' or '2'
+ * (0x31 or 0x32), which is what the contract uses: starknet.js reads a bare "1" as the number 1, so it is passed encoded.
  */
 export function sessionTypedData(session: Session, chainId: bigint): TypedData {
   assertValid(session);
   return {
     types: SESSION_TYPES,
     primaryType: "Session",
-    domain: { name: "OutisAccount.session", version: shortString.encodeShortString("1"), chainId: toHex(chainId), revision: "1" },
+    domain: { name: "OutisAccount.session", version: shortString.encodeShortString(String(session.policyVersion ?? 1)), chainId: toHex(chainId), revision: "1" },
     message: {
       "Expires At": session.expiresAt.toString(),
       "Allowed Methods": toHex(allowedMethodsRoot(session.allowedMethods)),
@@ -188,6 +210,28 @@ export function sessionTypedData(session: Session, chainId: bigint): TypedData {
 /** The session's hash on `account`: the session's identity on-chain. */
 export function sessionHash(session: Session, chainId: bigint, account: bigint): bigint {
   return typedDataHash(account, sessionTypedData(session, chainId));
+}
+
+/** Rebuild the identity from event fields. Only the encoded metadata string is available. */
+export function registeredPolicy(session: Omit<Session, "metadata"> & { metadataHash: bigint; hash: bigint }, chainId: bigint, account: bigint): 1 | 2 | undefined {
+  // Validate each candidate under its own domain. An Open marker is invalid in v1,
+  // and a historical rolling token limit is invalid in v2.
+  for (const version of [2, 1] as const) {
+    let data: TypedData;
+    try {
+      data = sessionTypedData({ ...session, metadata: "", policyVersion: version }, chainId);
+    } catch {
+      continue;
+    }
+    const values = structValues(data.types, "Session", data.message, "1");
+    // structValues starts with the type hash. Metadata follows the fee limit.
+    values[6] = session.metadataHash;
+    const body = hash.computePoseidonHashOnElements(values);
+    const domainHash = structHash(data.types, "StarknetDomain", data.domain, "1");
+    const identity = hash.computePoseidonHashOnElements([shortString.encodeShortString("StarkNet Message"), domainHash, account, body]);
+    if (BigInt(identity) === session.hash) return version;
+  }
+  return undefined;
 }
 
 function allowedMethodMessage(method: AllowedMethod) {
@@ -236,7 +280,17 @@ export class MethodNotAllowedError extends Error {
 }
 
 /** A Merkle proof for each call's method. Throws for a call the session doesn't allow. */
-export function sessionProofs(session: Session, calls: Call[]): bigint[][] {
+export function sessionProofs(session: Session, calls: Call[], account?: bigint): bigint[][] {
+  if (isOpenAccess(session.allowedMethods)) {
+    requireCurrentPolicy(session);
+    return calls.map(call => {
+      if (call.to === account || (call.to === 0n && (calls.length !== 1 || !validBoundedApproval(call, account))) ||
+          [...UNSUPPORTED_SESSION_METHODS].some(name => selector(name) === call.selector)) {
+        throw new MethodNotAllowedError(call);
+      }
+      return [];
+    });
+  }
   const leaves = session.allowedMethods.map(methodLeaf);
   return calls.map((call) => {
     const found = proof(leaves, methodLeaf({ contract: call.to, selector: call.selector }));
@@ -283,9 +337,10 @@ export function serializeSession(session: Session): bigint[] {
 
 /** The call the owner makes on the agent account to register a session and publish its allowlists. */
 export function registerSessionCall(account: bigint, session: Session): Call {
+  requireCurrentPolicy(session);
   return {
     to: account,
-    selector: selector("register_session"),
+    selector: selector("register_session_v2"),
     calldata: [
       ...serializeSession(session),
       BigInt(session.allowedMethods.length),
@@ -329,7 +384,7 @@ export function sessionMessageSignature(args: {
   const messageHash = typedDataHash(account, message);
   const { signer, r, s } = key.sign(sessionSignedMessageHash(messageHash, sessionHash(session, chainId, account)));
   return [
-    SESSION_MAGIC,
+    ...signaturePrefix(session),
     SESSION_KIND.message,
     ...serializeSession(session),
     0n,
@@ -387,7 +442,7 @@ export function sessionPoolSignature(args: { session: Session; chainId: bigint; 
   if (session.pool === 0n) throw new Error("The session names no pool");
   if (key.guid !== session.sessionKey) throw new Error("The session key doesn't match the session");
   const { signer, r, s } = key.sign(sessionPoolHash(actionHash, sessionHash(session, chainId, account)));
-  return [SESSION_MAGIC, SESSION_KIND.pool, ...serializeSession(session), 0n, signer.pubkey, r, s];
+  return [...signaturePrefix(session), SESSION_KIND.pool, ...serializeSession(session), 0n, signer.pubkey, r, s];
 }
 
 export type SessionToken = {
@@ -401,7 +456,7 @@ export type SessionToken = {
 export function sessionSignature(token: SessionToken): bigint[] {
   const { signer, r, s } = token.sessionSignature;
   return [
-    SESSION_MAGIC,
+    ...signaturePrefix(token.session),
     SESSION_KIND.transaction,
     ...serializeSession(token.session),
     // SignerSignature::Starknet((signer, signature)): a single signature, without a count

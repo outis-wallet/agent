@@ -104,6 +104,7 @@ describe("a viewing key sealed to a session key", () => {
 
 describe("a session's signature for a private action", () => {
   const session: Session = {
+    policyVersion: 2,
     expiresAt: 1900000000n,
     allowedMethods: [],
     allowedMessages: [],
@@ -164,7 +165,7 @@ describe("a session's signature for a private action", () => {
 
   it("is the session's pool signature of that hash", async () => {
     const signature = await sessionPoolSigner({ session, chainId: CHAIN_ID, account: ACCOUNT, key, viewingKey: 0x777n }).signTransaction(calls, details);
-    expect(signature.slice(0, 2).map(BigInt)).toEqual([BigInt(shortString.encodeShortString("session")), BigInt(shortString.encodeShortString("pool"))]);
+    expect(signature.slice(0, 3).map(BigInt)).toEqual([BigInt(shortString.encodeShortString("session")), 0x7632n, BigInt(shortString.encodeShortString("pool"))]);
     const [r, s] = signature.slice(-2).map(BigInt);
     const signed = sessionPoolHash(poolActionHash(args), sessionHash(session, CHAIN_ID, ACCOUNT));
     expect(ec.starkCurve.verify(new ec.starkCurve.Signature(r!, s!), signed.toString(16), ec.starkCurve.getPublicKey("0x12345"))).toBe(true);

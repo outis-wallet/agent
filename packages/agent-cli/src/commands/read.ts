@@ -11,7 +11,7 @@ import {
   tokenInfo,
   type Token,
 } from "@outis-wallet/agent/core";
-import { approvalTokens, limitTokens } from "@outis-wallet/agent";
+import { isOpenAccess, approvalTokens, limitTokens } from "@outis-wallet/agent";
 import type { Context } from "../context.ts";
 import { checkAgentClass, checkRegistration, ownSessions, requireAccount, requireSession } from "../context.ts";
 import { CliError, type Printer } from "../output.ts";
@@ -31,9 +31,12 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
   const listed = sessions.filter((s) => s.account === account).map((s) => ({
     account: toHex(s.account),
     session: toHex(s.hash),
+    policyVersion: s.session.policyVersion ?? 1,
+    requiresReapproval: s.session.policyVersion !== 2,
     expiresAt: Number(s.session.expiresAt),
     expired: s.session.expiresAt < now,
-    methods: s.session.allowedMethods.map((m) => ({ contract: toHex(m.contract), selector: toHex(m.selector) })),
+    access: s.session.policyVersion === 2 && isOpenAccess(s.session.allowedMethods) ? "open" : "restricted",
+    methods: s.session.policyVersion === 2 && isOpenAccess(s.session.allowedMethods) ? [] : s.session.allowedMethods.map((m) => ({ contract: toHex(m.contract), selector: toHex(m.selector) })),
     // The privacy pool the session may sign the account's private actions in, if it names one
     pool: s.session.pool === 0n ? null : toHex(s.session.pool),
   }));
@@ -52,7 +55,7 @@ export async function status(ctx: Context, out: Printer): Promise<void> {
       ...(account !== undefined ? [`account  ${toHex(account)}`] : []),
       ...(request && listed.length === 0 ? ["waiting  for the user to approve: `outis connect --wait`"] : []),
       ...(account !== undefined && !request && listed.length === 0 ? ["session  none: no permissions yet. Run `outis connect` with what a task needs"] : []),
-      ...listed.map((s) => `session  ${s.session} on ${s.account}, ${s.expired ? "expired" : `expires ${new Date(s.expiresAt * 1000).toISOString()}`}${s.pool ? `, signs in the pool ${s.pool}` : ""}`),
+      ...listed.map((s) => `session  ${s.session} on ${s.account}, ${s.access}, ${s.requiresReapproval ? "legacy, request fresh approval" : s.expired ? "expired" : `expires ${new Date(s.expiresAt * 1000).toISOString()}`}${s.pool ? `, signs in the pool ${s.pool}` : ""}`),
     ],
   );
 }
@@ -147,6 +150,8 @@ export async function budget(ctx: Context, out: Printer, requested?: string): Pr
     {
       account: toHex(account),
       session: toHex(hash),
+      policyVersion: session.policyVersion ?? 1,
+      access: isOpenAccess(session.allowedMethods) ? "open" : "restricted",
       registered: true,
       revoked: false,
       expiresAt: Number(session.expiresAt),
@@ -157,7 +162,7 @@ export async function budget(ctx: Context, out: Printer, requested?: string): Pr
         symbol: token.symbol,
         limit: formatAmount(limit.amount, token.decimals, token.decimals),
         periodSeconds: Number(limit.period),
-        spent: formatAmount(spent, token.decimals, token.decimals),
+        [session.policyVersion === 2 ? "grantedAndSent" : "spent"]: formatAmount(spent, token.decimals, token.decimals),
         left: formatAmount(left, token.decimals, token.decimals),
         resetsAt: resetsAt === undefined ? null : Number(resetsAt),
       })),
@@ -170,7 +175,7 @@ export async function budget(ctx: Context, out: Printer, requested?: string): Pr
       },
     },
     [
-      ...limits.map(({ token, limit, left }) => `${formatAmount(left, token.decimals)} of ${formatAmount(limit.amount, token.decimals)} ${token.symbol} left${limit.period ? ` this period (${limit.period}s)` : ""}`),
+      ...limits.map(({ token, limit, left, spent }) => `${session.policyVersion === 2 ? `${formatAmount(spent, token.decimals, token.decimals)} granted/sent, ` : ""}${formatAmount(left, token.decimals, token.decimals)} of ${formatAmount(limit.amount, token.decimals)} ${token.symbol} left${limit.period ? ` this period (${limit.period}s)` : ""}`),
       `${formatAmount(fees.left, 18)} of ${formatAmount(session.feeLimit.amount, 18)} STRK left for fees`,
       `expires ${new Date(Number(session.expiresAt) * 1000).toISOString()}`,
     ],

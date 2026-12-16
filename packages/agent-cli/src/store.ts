@@ -71,6 +71,7 @@ export async function ensureKey(network: string): Promise<SessionKey> {
 
 function sessionToJson(session: Session) {
   return {
+    policyVersion: session.policyVersion,
     expiresAt: toHex(session.expiresAt),
     allowedMethods: session.allowedMethods.map((m) => ({ contract: toHex(m.contract), selector: toHex(m.selector) })),
     allowedMessages: session.allowedMessages.map((m) => ({ domainHash: toHex(m.domainHash), typeHash: toHex(m.typeHash) })),
@@ -84,6 +85,7 @@ function sessionToJson(session: Session) {
 
 function sessionFromJson(json: ReturnType<typeof sessionToJson>): Session {
   return {
+    ...(json.policyVersion !== undefined && { policyVersion: json.policyVersion }),
     expiresAt: BigInt(json.expiresAt),
     allowedMethods: json.allowedMethods.map((m) => ({ contract: BigInt(m.contract), selector: BigInt(m.selector) })),
     allowedMessages: json.allowedMessages.map((m) => ({ domainHash: BigInt(m.domainHash), typeHash: BigInt(m.typeHash) })),

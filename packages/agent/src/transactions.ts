@@ -14,7 +14,7 @@ import {
   type TransactionProof,
 } from "./core/index.ts";
 import { hash, type constants } from "starknet";
-import { AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata } from "./account.ts";
+import { supportsNewSessions, AGENT_ACCOUNT_CLASS_HASH, AGENT_ACCOUNT_SALT, agentAccountAddress, agentConstructorCalldata } from "./account.ts";
 import { sessionHash, sessionMessageHash, sessionProofs, sessionSignature, type Session, type SessionKey } from "./session.ts";
 
 const VERSION = "0x3" as const;
@@ -81,8 +81,8 @@ export async function prepareSessionInvoke(
 ): Promise<PreparedSessionInvoke> {
   const { chainId, sender, session, signer, calls, proof } = args;
   assertSessionSigner(session, signer);
-  const proofs = sessionProofs(session, calls);
-  if (await rpc.classHashAt(sender) !== AGENT_ACCOUNT_CLASS_HASH) throw new Error("Unsupported agent class");
+  const proofs = sessionProofs(session, calls, sender);
+  if (session.policyVersion !== 2 || !supportsNewSessions(await rpc.classHashAt(sender))) throw new Error("Unsupported agent class");
   const placeholder = sessionSignature({
     session, sessionSignature: { signer, r: 1n, s: 1n }, proofs,
   });
@@ -116,12 +116,12 @@ export async function prepareSessionInvoke(
 /** Signs and submits a prepared invoke using the registered session key. */
 export async function submitSessionInvoke(rpc: Pick<Rpc, "addInvokeTransaction" | "classHashAt">, prepared: PreparedSessionInvoke, key: SessionKey): Promise<bigint> {
   assertSessionSigner(prepared.session, key.signer);
-  if (await rpc.classHashAt(prepared.sender) !== AGENT_ACCOUNT_CLASS_HASH) throw new Error("Unsupported agent class");
+  if (prepared.session.policyVersion !== 2 || !supportsNewSessions(await rpc.classHashAt(prepared.sender))) throw new Error("Unsupported agent class");
   const identity = sessionHash(prepared.session, prepared.chainId, prepared.sender);
   const signature = sessionSignature({
     session: prepared.session,
     sessionSignature: key.sign(sessionMessageHash(prepared.hash, identity)),
-    proofs: sessionProofs(prepared.session, prepared.calls),
+    proofs: sessionProofs(prepared.session, prepared.calls, prepared.sender),
   });
   return rpc.addInvokeTransaction(invokeTransaction(prepared, VERSION, signature));
 }
@@ -154,6 +154,7 @@ function deployTransaction(owner: Signer, classHash: bigint, bounds: ResourceBou
 /** Estimates deployment at the agents' salt (AGENT_ACCOUNT_SALT). The counterfactual address must already hold STRK for the fee. */
 export async function prepareAgentDeploy(rpc: Pick<Rpc, "estimateFee">, args: { chainId: bigint; owner: Signer; classHash?: bigint }): Promise<PreparedAgentDeploy> {
   const { chainId, owner, classHash = AGENT_ACCOUNT_CLASS_HASH } = args;
+  if (!supportsNewSessions(classHash)) throw new Error("Unsupported agent class");
   const address = agentAccountAddress(owner, AGENT_ACCOUNT_SALT, classHash);
   const placeholder = serializeAccountSignature({ signer: owner, r: 1n, s: 1n });
   const estimate = await rpc.estimateFee(deployTransaction(owner, classHash, ZERO_BOUNDS, QUERY_VERSION, placeholder));
@@ -178,7 +179,7 @@ export async function prepareAgentDeploy(rpc: Pick<Rpc, "estimateFee">, args: { 
 
 /** Submits the deployment with the owner's signature over prepared.hash. */
 export async function submitAgentDeploy(rpc: Pick<Rpc, "addDeployAccountTransaction">, prepared: PreparedAgentDeploy, signature: SignerSignature): Promise<bigint> {
-  if (prepared.classHash !== AGENT_ACCOUNT_CLASS_HASH || prepared.address !== agentAccountAddress(prepared.owner)) {
+  if (!supportsNewSessions(prepared.classHash) || prepared.address !== agentAccountAddress(prepared.owner, AGENT_ACCOUNT_SALT, prepared.classHash)) {
     throw new Error("Unsupported agent deployment");
   }
   return rpc.addDeployAccountTransaction(deployTransaction(prepared.owner, prepared.classHash, prepared.bounds, VERSION, serializeAccountSignature(signature)));

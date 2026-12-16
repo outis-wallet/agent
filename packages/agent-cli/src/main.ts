@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import { loadTypedDataFromFile } from "@outis-wallet/typed-data/node";
 import { call, execute, send, transaction } from "./commands/act.ts";
+import { outside } from "./commands/outside.ts";
 import { connect, syncCommand } from "./commands/connect.ts";
 import { privateCommand } from "./commands/private.ts";
 import { balance, budget, status } from "./commands/read.ts";
@@ -13,14 +14,16 @@ const HELP = `outis: an Outis agent account, driven by a session the user approv
 
 Usage: outis <command> [options]
 
-  connect [--name N] [--ask send,swap,sign] [--method <contract>:<entrypoint>[:<why>]]...
+  connect [--name N] [--open] [--ask send,swap,sign] [--method <contract>:<entrypoint>[:<why>]]...
           [--approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]]...
           [--message <typed-data.json>]... [--limit <amount>:<token>]... [--fees <STRK>]
-          [--for 1d|7d|30d] [--wait] [--account <address>]
+          [--for 1d|7d|30d | --days 1|7|30] [--wait] [--account <address>]
                          ask the user for a session: prints a link to approve.
+                         --open requests any app and dynamic grants. Other app actions can
+                         affect assets outside the limits. Signing still requires --message.
                          --ask names actions the keychain knows; --method asks for any other
                          contract method, --message for a kind of message (from an example).
-                         --limit proposes what the session may spend of a token in all, --fees
+                         --limit proposes the lifetime total granted and sent per token, --fees
                          its fee budget in all (2 STRK), --for how long it lasts (7 days). The
                          user can change any of them.
                          With none of them, the link only connects you to the account the user
@@ -41,6 +44,12 @@ Usage: outis <command> [options]
   execute --calls <calls.json | ->
                          several calls in one transaction, in order, all or none: a JSON array of
                          {"contract": "0x…", "entrypoint": "name", "calldata": ["…"]} (1 to 16)
+  outside (--calls <calls.json | -> | --approval TOKEN:SPENDER:ENTRYPOINT:AMOUNT[:ARG,...]) --caller <relayer-address>
+          [--nonce N] [--valid-for seconds]
+                         sign permitted calls for execute_from_outside_v2; prints a call for a
+                         separate fee-paying relayer to submit. Does not send a transaction.
+                         A new random nonce is used unless --nonce is given (reuse one to avoid
+                         duplicate effects after a lost response). Default validity is 300 seconds.
   call <contract> <entrypoint> [calldata...]
                          read a contract
   sign <typed-data.json | -> [--min-life seconds]
@@ -58,6 +67,7 @@ Usage: outis <command> [options]
                          out of the pool: to the account itself, or to the address named
 
 Options:
+  --session HASH         pin budget, send, execute, outside, sign or private to one session. No fallback.
   --json                 one JSON object on stdout: {ok, ...} or {ok: false, error: {code, message, next}}
   --network <name>       sepolia, mainnet or devnet; or OUTIS_NETWORK. Left out, the one
                          network you have an account on, or sepolia
@@ -77,9 +87,11 @@ async function main(argv: string[]): Promise<number> {
       json: { type: "boolean", default: false },
       network: { type: "string" },
       name: { type: "string", default: "" },
+      open: { type: "boolean", default: false },
+      days: { type: "string" },
       ask: { type: "string", default: "" },
       approval: { type: "string", multiple: true, default: [] },
-      session: { type: "string" },
+      session: { type: "string", multiple: true },
       method: { type: "string", multiple: true, default: [] },
       message: { type: "string", multiple: true, default: [] },
       limit: { type: "string", multiple: true, default: [] },
@@ -90,6 +102,9 @@ async function main(argv: string[]): Promise<number> {
       "min-life": { type: "string", default: "86400" },
       account: { type: "string" },
       calls: { type: "string" },
+      caller: { type: "string" },
+      nonce: { type: "string" },
+      "valid-for": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -107,8 +122,21 @@ async function main(argv: string[]): Promise<number> {
     const ctx = context(values.network);
     // Outis's node is told the wallet's origin, which it asks for (nodeOrigin.ts).
     globalThis.fetch = withNodeOrigin(globalThis.fetch, ctx.network);
-    if (values.approval.length && command !== "connect" && command !== "execute") throw new CliError("usage", "--approval is for connect and execute");
-    if (values.session !== undefined && command !== "budget") throw new CliError("usage", "--session is for budget");
+    if ((values.open || values.days !== undefined) && command !== "connect") throw new CliError("usage", "--open and --days are for connect");
+    if (values.days !== undefined && !["1", "7", "30"].includes(values.days)) throw new CliError("usage", "--days takes 1, 7 or 30");
+    if (values.days !== undefined && values.for !== undefined) throw new CliError("usage", "Choose either --days or --for");
+    if (values.approval.length && command !== "connect" && command !== "execute" && command !== "outside") {
+      throw new CliError("usage", "--approval is for connect, execute and outside");
+    }
+    if (values.session !== undefined) {
+      if (values.session.length !== 1 || !["budget", "send", "execute", "outside", "sign", "private"].includes(command) || !/^0x[0-9a-fA-F]{1,64}$/.test(values.session[0]!)) {
+        throw new CliError("usage", "--session takes a session hash for budget, send, execute, outside, sign or private");
+      }
+      ctx.sessionHash = BigInt(values.session[0]!);
+    }
+    if ((values.caller !== undefined || values.nonce !== undefined || values["valid-for"] !== undefined) && command !== "outside") {
+      throw new CliError("usage", "--caller, --nonce and --valid-for are for outside");
+    }
     switch (command) {
       case "connect":
         await connect(ctx, out, {
@@ -119,7 +147,8 @@ async function main(argv: string[]): Promise<number> {
           messages: values.message,
           limits: values.limit,
           fees: values.fees,
-          for: values.for,
+          open: values.open,
+          for: values.days === undefined ? values.for : values.days + "d",
           wait: values.wait,
           timeoutSeconds: Number(values.timeout),
           account: values.account,
@@ -135,13 +164,17 @@ async function main(argv: string[]): Promise<number> {
         await balance(ctx, out, args);
         break;
       case "budget":
-        await budget(ctx, out, values.session);
+        await budget(ctx, out, values.session?.[0]);
         break;
       case "send":
         await send(ctx, out, args);
         break;
       case "execute":
         await execute(ctx, out, args, values.calls, values.approval);
+        break;
+      case "outside":
+        if (args.length || values.approval.length > 1) throw new CliError("usage", "outside takes one --calls or --approval, not positional or multiple approvals");
+        await outside(ctx, out, values.calls, values.caller, values.nonce, values["valid-for"], values.approval[0]);
         break;
       case "call":
         await call(ctx, out, args);

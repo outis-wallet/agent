@@ -13,8 +13,37 @@ accounts.
 | [`packages/typed-data`](packages/typed-data) | `@outis-wallet/typed-data` | SNIP-12 hashing by the crate below, in WebAssembly |
 | [`crates/typed-data`](crates/typed-data) | `outis-typed-data` (Rust) | SNIP-12 typed data hashed exactly as starknet.js hashes it, refusing what it would read two ways |
 
-Sepolia and mainnet, once the user has turned AI agents on in their wallet (Settings → Experimental).
+Version 0.5.0 requires an Outis wallet with v3 and v4 request support and the OutisAccount
+0.6.1 class declared on the target network. Before upgrading, check that both are available.
+Keep using 0.4.3 for an existing 0.6.0 session until the owner is ready to upgrade.
+Enable AI agents in the wallet under Settings → Experimental.
 Agent accounts are new and unaudited: keep what you put in them small.
+
+## Open access
+
+Restricted sessions are the default. To let the agent choose apps, methods and bounded
+spenders at execution time, request Open access explicitly.
+
+```sh
+outis connect --open --limit 100:USDC --limit 50:STRK --fees 5 --days 7
+```
+
+Open uses a v4 link. The owner must tick Open access separately. Restricted requests use v3.
+Do not combine `--open` with `--ask`, `--method` or a connection-time `--approval`.
+Signatures still require separate `--message` permissions for the exact domain and type.
+Check `outis status --json` for `access` and pin a session with `--session HASH`.
+
+Open includes direct sends and lets the agent choose the token, spender, method, arguments
+and amount for each standalone `execute --approval` or `outside --approval`. Each signed
+operation commits to all of them. The account requires zero initial allowance and clears it
+afterward. The full grant and every direct send count toward the same lifetime limit per token.
+A zero or omitted limit allows neither. Fees are separate. Raw approvals and account
+administration remain unavailable.
+
+**Open access can affect assets beyond these limits**, even with zero token limits.
+Any app action may affect NFTs, positions or funds through existing or future owner allowances
+and other app-specific operations. Permitted signatures can also authorize spending independently.
+Use a dedicated account with only the assets and permissions intended for this agent.
 
 ## The agent never holds a private key to an account
 
@@ -32,20 +61,18 @@ The wallet's screens and the CLI's checks aren't what stop it. A session allows 
 
 - **Named contract entrypoints.** It can call only the contract methods the user approved, such as
   `transfer` on STRK. Any other call is refused.
-- **Spending up to its limits.** It can spend each token only up to an amount per period (for example
-  10 STRK a day), and pay fees only up to its own fee limit.
+- **Approval & Send Limit.** Each token has one lifetime quota per session for direct sends
+  and bounded grants. Fees have their own limit.
 - **Named kinds of message.** It can sign only SNIP-12 messages of the types the user approved.
 - **Until it ends.** A session has an expiry, and the user can revoke it at any time. Changing the
   account's owner ends every session too.
 
-Raw allowances and operator grants remain forbidden. Version 0.4.3 supports one
-[transaction-scoped approval](packages/agent-cli/README.md#bounded-approvals) at a time on a new
-agent account using the revised 0.6.0 class. It binds the exact action, clears its allowance in the same transaction
-and charges the greater of the grant and the token's net debit to a lifetime budget.
-
-The worst a leaked or misbehaving session key can do is spend what its session allows, until it
-expires or the user stops it. It can never touch the user's own accounts: an agent account isn't
-linked to them, on-chain or anywhere else.
+Each successful [bounded approval](packages/agent-cli/README.md#bounded-approvals) charges
+the full amount once, including the unused part. A grant of 60 followed by a direct send of
+40 exhausts 100, even when the spender only takes 20. Incoming funds never replenish the
+quota. Omitted and zero quotas block both operations. A positive quota alone grants no method.
+Other approved app actions, current and future owner allowances, and permitted signatures
+such as permits can move funds independently. Review those permissions separately.
 
 ## How an agent gets a session
 
@@ -55,7 +82,7 @@ linked to them, on-chain or anywhere else.
    key.
 2. The user opens the link in the Outis wallet (the Chrome extension) and checks that the code is the
    one the bot shows. The wallet doesn't trust anything in the link: it hashes everything it shows
-   again. The user chooses the limits (what the session may spend per token and per period, what it
+   again. The user chooses the limits (how much it may grant or send per token, what it
    may pay in fees, when it ends) and approves.
 3. The wallet registers the session on the agent's own account, an Outis account whose owner key the
    wallet derives from the user's recovery phrase. Nothing on-chain links that account to the user's
@@ -110,12 +137,23 @@ Report it privately through GitHub (Security → Report a vulnerability) rather 
 one commit. The CLI holds the library it was built with, so one number names both, and a wallet that
 takes the library at a version works with the CLI of that version.
 
+## Account compatibility
+
+SDK 0.5.0 targets the 0.6.1 class `0x17a26dc057932d2ee810360b4c4e89ccbefac1365adfcf6b9309bfa752b31d4`.
+Requests v3 and v4 use `policyVersion: 2`, `register_session_v2` and SNIP-12 domain version
+`'2'`. Legacy hashes are readable for history. New registrations and signing require
+explicit policy 2. A legacy link or pending request requires a fresh v3 or v4 request.
+
+The wallet owner can upgrade a bounded-approval 0.6.0 agent in place. The owner reviews
+the target class and maximum fee separately from the fresh session. The upgrade ends
+every prior session. The address, balances, existing allowances and historical records
+remain. The CLI cannot initiate an upgrade with a session key. Use the current CLI
+and wallet together. Older CLIs may refuse the new class.
+Each signature kind retains its own scope with the extra `'v2'` marker after `'session'`.
+Discovery verifies the policy against the event hash without changing the event schema.
+
 ## Local account and approval checks
 
-Version 0.4.3 recognizes only the bounded-approval build of 0.6.0
-(`0x42334a7b6cd3141a6d228ed4530f05fab1cea29d05f6c3923b3157d35230c9f`).
-The original class is a historical fixture for the same-version upgrade test. Its accounts
-need the previous release for access. Existing funds and sessions remain on their original accounts.
 Build the SDK, including its typed-data dependency, and run `scarb --release build` in a
 sibling checkout named `outis-contracts`. Start a disposable starknet-devnet 0.12.0 on
 127.0.0.1 port 15739 with seed 0. Run the following from the agent checkout with Node 22.
@@ -125,6 +163,6 @@ node --experimental-strip-types packages/agent/test/devnet-approval.mjs
 ```
 
 The test uses local predeployed accounts and generated keys. It deploys the revised class,
-checks that the previous class is refused for both deployment and a same-version upgrade, registers a scoped call, and checks discovery,
+checks that the previous class is refused for both deployment and a downgrade, registers a scoped call, and checks discovery,
 shared spending across direct and relayed execution, and rollback after failed cleanup.
 Set `DEVNET_PORT` to change the local port.

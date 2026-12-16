@@ -4,6 +4,7 @@ import { AGENT_ACCOUNT_CLASS_HASH, SessionKey, prepareSessionInvoke, serializeSe
 
 const key = SessionKey.fromPrivateKey("0x12345");
 const session: Session = {
+  policyVersion: 2,
   expiresAt: 1900000000n,
   allowedMethods: [{ contract: STRK.address, selector: selector("transfer") }],
   allowedMessages: [],
@@ -46,8 +47,8 @@ describe("session invokes", () => {
     expect(estimation).toHaveBeenCalledTimes(2);
     const [first] = estimation.mock.calls[0]!;
     expect(first).toMatchObject({ type: "INVOKE", version: "0x100000000000000000000000000000003", nonce: "0x7", sender_address: "0x123" });
-    // The two tags and the serialized session are followed directly by the placeholder [0, pubkey, 1, 1].
-    expect((first.signature as string[]).slice(2 + serializeSession(session).length, -2).map(BigInt)).toEqual([
+    // The three tags and the serialized session are followed directly by the placeholder [0, pubkey, 1, 1].
+    expect((first.signature as string[]).slice(3 + serializeSession(session).length, -2).map(BigInt)).toEqual([
       0n, key.signer.pubkey, 1n, 1n,
     ]);
     // The second estimate names the first's amounts at 1 fri a unit: enough for validation to charge the

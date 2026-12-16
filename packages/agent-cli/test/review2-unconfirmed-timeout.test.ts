@@ -36,6 +36,7 @@ afterEach(async () => {
 async function setUp(accountNonce: bigint) {
   const key = await store.ensureKey("sepolia");
   const session: Session = {
+    policyVersion: 2,
     expiresAt: NOW + 7n * 86400n,
     allowedMethods: [{ contract: STRK.address, selector: selector("transfer") }],
     allowedMessages: [],

@@ -2,7 +2,7 @@ import { selector, toHex } from "../src/core/index.ts";
 import { ec, hash, shortString, typedData, type TypedData } from "starknet";
 import { describe, expect, it } from "vitest";
 import {
-  MessageNotAllowedError,
+  MessageNotAllowedError, boundedApprovalCall, OPEN_ACCESS, sessionProofs,
   POOL_CALL_SET_TYPE_HASH,
   SESSION_KIND,
   SESSION_MAGIC,
@@ -35,11 +35,11 @@ const METADATA_HASH = 0x2c0d8a7273b9dd3b667bae46e8e24b44684be35c3fca44e69eb14779
 // The STRK20 pool on Sepolia
 const POOL = 0x0254a6b2997ef52e9f830ce1f543f6b29768295e8d17e2267d672c552cfe0d91n;
 // From the same fixture: the session's hash, and what its key signs for the action or transaction 0x1234
-const SESSION_HASH = 0x15372bd8d12d9beb4fc2c87404a52ca453df7ffb982318b0388dc534ee2954en;
-const POOL_SIGNED_HASH = 0x3ac642d8f4913e29f0de010fee9bebcf310b899d30ec4bf72850d2073fe02fen;
-const TRANSACTION_SIGNED_HASH = 0x4768221b715d329d40d0f8e528f13db6dc084f386d83d95599dd3158329877cn;
+const SESSION_HASH = 0x72415ec9a05f04e29e84fb1ae1bb88533557e8b8a51c9863be24a9937f62356n;
+const POOL_SIGNED_HASH = 0x7a831b66fc597074472ec08855582c935159c5ec270d2d3c69be5b2a143289an;
+const TRANSACTION_SIGNED_HASH = 0x6810a48b8c44cd01a407dc0fcf2d5869f696a8a6263b55694afe010e580610cn;
 // What its key signs for a message of hash 0x1234, 'message' first (since 2026-11-28)
-const MESSAGE_SIGNED_HASH = 0x26246424484b1cd271aa607179cfce4aee622bb39211f11b7f614be27119833n;
+const MESSAGE_SIGNED_HASH = 0x5a0c5fddfdab82fa7a742cc03ab08a0f2665e074072dec63f4fb388e79b222dn;
 
 const game: TypedData = {
   types: {
@@ -61,6 +61,7 @@ const game: TypedData = {
 };
 
 const session: Session = {
+  policyVersion: 2,
   expiresAt: 1900000000n,
   allowedMethods: [
     { contract: STRK, selector: selector("transfer") },
@@ -68,7 +69,7 @@ const session: Session = {
   ],
   allowedMessages: [{ domainHash: GAME_DOMAIN, typeHash: GAME_TYPE }],
   spendingLimits: [
-    { token: STRK, amount: 100000000000000000000n, period: 86400n },
+    { token: STRK, amount: 100000000000000000000n, period: 0n },
     { token: 0x456n, amount: (1n << 128n) + 5n, period: 0n },
   ],
   feeLimit: { amount: 2000000000000000000n, period: 86400n },
@@ -83,7 +84,7 @@ const serialized = [
   METHODS_ROOT,
   MESSAGE_LEAF,
   2n,
-  STRK, 100000000000000000000n, 0n, 86400n,
+  STRK, 100000000000000000000n, 0n, 0n,
   0x456n, 5n, 1n, 0n,
   2000000000000000000n, 86400n,
   METADATA_HASH,
@@ -97,6 +98,9 @@ describe("session fixture", () => {
     expect(messageLeaf(session.allowedMessages[0]!)).toBe(MESSAGE_LEAF);
     // outis-wallet/contracts, tests/test_offchain_hashing.cairo, session_hash_matches_starknet_js
     expect(sessionHash(session, CHAIN_ID, ACCOUNT)).toBe(SESSION_HASH);
+    const legacy = { ...session, policyVersion: 1 as const, spendingLimits: session.spendingLimits.map((l,i) => i ? l : {...l, period: 86400n}) };
+    expect(sessionHash(legacy, CHAIN_ID, ACCOUNT)).toBe(0x15372bd8d12d9beb4fc2c87404a52ca453df7ffb982318b0388dc534ee2954en);
+    expect(() => registerSessionCall(ACCOUNT, legacy)).toThrow(/Legacy/);
   });
 
   it("gives a session another hash for another pool, and for none", () => {
@@ -118,7 +122,7 @@ describe("session fixture", () => {
   it("builds the registration call with counted method and message lists", () => {
     expect(registerSessionCall(ACCOUNT, session)).toEqual({
       to: ACCOUNT,
-      selector: selector("register_session"),
+      selector: selector("register_session_v2"),
       calldata: [
         ...serialized,
         2n,
@@ -172,10 +176,10 @@ describe("session pool signatures", () => {
 
   it("is ['session', 'pool'], the session, then the key's signature over the three-input hash", () => {
     const signature = sessionPoolSignature(args);
-    expect(signature.slice(0, 2)).toEqual([BigInt(shortString.encodeShortString("session")), BigInt(shortString.encodeShortString("pool"))]);
-    expect(signature.slice(2, 19)).toEqual(serializeSession(registered));
-    expect(signature.slice(19, 21)).toEqual([0n, key.signer.pubkey]);
-    expect(signature).toHaveLength(23);
+    expect(signature.slice(0, 3)).toEqual([BigInt(shortString.encodeShortString("session")), 0x7632n, BigInt(shortString.encodeShortString("pool"))]);
+    expect(signature.slice(3, 20)).toEqual(serializeSession(registered));
+    expect(signature.slice(20, 22)).toEqual([0n, key.signer.pubkey]);
+    expect(signature).toHaveLength(24);
     expect(verifies(signature, sessionPoolHash(0x1234n, identity))).toBe(true);
     // Not what the key signs for a transaction or a message of the same hash, nor for another action or session
     expect(verifies(signature, sessionMessageHash(0x1234n, identity))).toBe(false);
@@ -198,7 +202,7 @@ describe("session pool signatures", () => {
       const transaction = sessionSignature({ session: registered, sessionSignature: key.sign(sessionMessageHash(actionHash, identity)), proofs: [] });
       expect(pool[0]).toBe(SESSION_MAGIC);
       expect(transaction[0]).toBe(SESSION_MAGIC);
-      expect([pool[1], transaction[1]]).toEqual([SESSION_KIND.pool, SESSION_KIND.transaction]);
+      expect([pool[2], transaction[2]]).toEqual([SESSION_KIND.pool, SESSION_KIND.transaction]);
       expect(sessionPoolHash(actionHash, identity)).not.toBe(sessionMessageHash(actionHash, identity));
       expect(verifies(pool, sessionMessageHash(actionHash, identity))).toBe(false);
       expect(verifies(transaction.slice(0, -1), sessionPoolHash(actionHash, identity))).toBe(false);
@@ -224,17 +228,17 @@ describe("session message signatures", () => {
 
   it("encodes the message token and signs the hash the contract verifies", () => {
     const signature = sessionMessageSignature(args);
-    expect(signature.slice(0, 2)).toEqual([BigInt(shortString.encodeShortString("session")), BigInt(shortString.encodeShortString("message"))]);
-    expect(signature.slice(2, 19)).toEqual([...serialized.slice(0, -2), key.guid, POOL]);
-    const [variant, pubkey, r, s] = signature.slice(19, 23);
+    expect(signature.slice(0, 3)).toEqual([BigInt(shortString.encodeShortString("session")), 0x7632n, BigInt(shortString.encodeShortString("message"))]);
+    expect(signature.slice(3, 20)).toEqual([...serialized.slice(0, -2), key.guid, POOL]);
+    const [variant, pubkey, r, s] = signature.slice(20, 24);
     expect(variant).toBe(0n);
     expect(pubkey).toBe(key.signer.pubkey);
-    expect(signature.slice(23)).toEqual([GAME_DOMAIN, GAME_TYPE, 3n, 0x676fn, 0x1234n, 0x5678n, 0n]);
+    expect(signature.slice(24)).toEqual([GAME_DOMAIN, GAME_TYPE, 3n, 0x676fn, 0x1234n, 0x5678n, 0n]);
 
     // Rebuild the hashes from the token, as Cairo does, and verify the actual ECDSA signature.
-    const structHash = hash.computePoseidonHashOnElements([signature[24]!, ...signature.slice(26, 29)]);
+    const structHash = hash.computePoseidonHashOnElements([signature[25]!, ...signature.slice(27, 30)]);
     const messageHash = hash.computePoseidonHashOnElements([
-      shortString.encodeShortString("StarkNet Message"), signature[23]!, ACCOUNT, structHash,
+      shortString.encodeShortString("StarkNet Message"), signature[24]!, ACCOUNT, structHash,
     ]);
     expect(messageHash).toBe(typedData.getMessageHash(game, toHex(ACCOUNT)));
     const identity = sessionHash(registered, CHAIN_ID, ACCOUNT);
@@ -254,10 +258,10 @@ describe("session message signatures", () => {
     const multiple = { ...registered, allowedMessages: [...registered.allowedMessages, other] };
     const signature = sessionMessageSignature({ ...args, session: multiple });
     const sibling = messageLeaf(other);
-    expect(signature.slice(29)).toEqual([1n, sibling]);
+    expect(signature.slice(30)).toEqual([1n, sibling]);
     const [left, right] = MESSAGE_LEAF < sibling ? [MESSAGE_LEAF, sibling] : [sibling, MESSAGE_LEAF];
-    expect(BigInt(hash.computePoseidonHash(left, right))).toBe(signature[4]);
-    expect(signature[4]).toBe(allowedMessagesRoot(multiple.allowedMessages));
+    expect(BigInt(hash.computePoseidonHash(left, right))).toBe(signature[5]);
+    expect(signature[5]).toBe(allowedMessagesRoot(multiple.allowedMessages));
   });
 
   it.each([
@@ -277,4 +281,34 @@ describe("session message signatures", () => {
     const message = { ...game, domain: { ...game.domain, revision } };
     expect(() => sessionMessageSignature({ ...args, message })).toThrow("SNIP-12 revision 1");
   });
+});
+
+it("commits Open access separately from empty or restricted methods", () => {
+  const open = { ...session, allowedMethods: [OPEN_ACCESS] };
+  const empty = { ...session, allowedMethods: [] };
+  const call = { to: 0xcafen, selector: selector("play"), calldata: [7n] };
+  expect(allowedMethodsRoot(open.allowedMethods)).toBe(0x3cbe2d500db5d4f79ba78c6a1c5c27f36ea517ca619cf964a7f70b35b24e071n);
+  expect(sessionHash(open, CHAIN_ID, ACCOUNT)).not.toBe(sessionHash(empty, CHAIN_ID, ACCOUNT));
+  expect(sessionProofs(open, [call, { ...call, to: 99n }])).toEqual([[], []]);
+  expect(() => sessionProofs(empty, [call])).toThrow();
+  expect(() => serializeSession({ ...open, policyVersion: 1 })).toThrow(/policy 2/);
+  expect(() => sessionProofs(session, [call])).toThrow();
+  expect(() => sessionProofs(open, [{ ...call, selector: selector("approve") }])).toThrow();
+  expect(() => serializeSession({ ...open, allowedMethods: [OPEN_ACCESS, ...session.allowedMethods] })).toThrow(/only method/);
+});
+
+it("checks a standalone Open grant and its inner action before producing proofs", () => {
+  const open = { ...session, allowedMethods: [OPEN_ACCESS] };
+  const grant = boundedApprovalCall({ token: toHex(STRK), amount: "12", spender: "0x1234", entrypoint: "buy", calldata: ["0x42"] });
+  expect(sessionProofs(open, [grant], ACCOUNT)).toEqual([[]]);
+  expect(() => sessionProofs(open, [grant], 0x1234n)).toThrow();
+  expect(() => sessionProofs(open, [grant, grant], ACCOUNT)).toThrow();
+  expect(() => sessionProofs(open, [{ ...grant, selector: 1n }], ACCOUNT)).toThrow();
+  for (const [at, value] of [[0, 0n], [1, 0n], [2, 0n], [3, 1n << 128n], [4, STRK], [5, selector("transfer")],
+    [5, selector("approve")], [5, selector("transfer_from")], [6, 2n]] as const) {
+    const calldata = [...grant.calldata];
+    calldata[at] = value;
+    const call = { ...grant, calldata, selector: BigInt(hash.computePoseidonHashOnElements(calldata)) };
+    expect(() => sessionProofs(open, [call], ACCOUNT)).toThrow();
+  }
 });

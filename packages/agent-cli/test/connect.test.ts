@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SN_MAIN, selector } from "@outis-wallet/agent/core";
 import { parseApproval } from "../src/commands/approval.ts";
-import { AGENT_ACCOUNT_CLASS_HASH, readAgentRequest, type RegisteredSession, type Session } from "@outis-wallet/agent";
+import { OPEN_ACCESS, AGENT_ACCOUNT_CLASS_HASH, readAgentRequest, type RegisteredSession, type Session } from "@outis-wallet/agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Connecting a bot to the account the user set up for it (since 0.3.0): a link that asks for nothing,
@@ -80,6 +80,7 @@ async function registration(account: bigint, block: number, more: Partial<Sessio
     allowedMessages: [],
     spendingLimits: [],
     feeLimit: { amount: ONE, period: 86400n },
+    ...(pending?.request?.v === 3 && {policyVersion: 2 as const}),
     metadata: pending?.metadata ?? "test",
     sessionKey: key.guid,
     pool: 0n,
@@ -142,14 +143,14 @@ describe("a link that asks for nothing", () => {
     expect(refusal.next).toContain("--account");
   });
 
-  it("takes a session an older wallet registered for it, on the named account", async () => {
-    const { ctx, out, results } = setUp();
+  it("refuses a pending legacy approval even if an old registration exists", async () => {
+    const { ctx, out } = setUp();
     await connect(ctx, out, options());
-    registry.found = [await registration(ACCOUNT, 1001, { feeLimit: { amount: 0n, period: 0n }, expiresAt: NOW + 30n * 86400n })];
-    await connect(ctx, out, options({ wait: true, account: "0xa11ce" }));
-    expect(results.at(-1)).toMatchObject({ account: "0xa11ce" });
-    expect(results.at(-1)!.session).not.toBeNull();
-    expect((await store.loadSessions("sepolia")).map((s) => s.account)).toEqual([ACCOUNT]);
+    const pending = (await store.loadRequest("sepolia"))!;
+    await store.saveRequest("sepolia", { ...pending, request: { ...pending.request!, v: 1 } });
+    registry.found = [await registration(ACCOUNT, 1001, {policyVersion: 1})];
+    await expect(connect(ctx, out, options({ wait: true, account: "0xa11ce" }))).rejects.toThrow(/Legacy approval/);
+    expect(await store.loadSessions("sepolia")).toEqual([]);
   });
 });
 
@@ -184,16 +185,13 @@ describe("a link that asks for something", () => {
   // The pentest of 2026-11-30, CLI F3. It used to wait for a session whatever its link asked for,
   // since the kept request didn't say. The link it prints is built from this command's flags, and a
   // 0.3 wallet registers no session for one that asks for nothing, so that wait never ended.
-  it("kept before 0.3.0, with only its metadata, waits for what the link it prints asks for", async () => {
+  it("requires a new link for legacy metadata-only requests", async () => {
     const { ctx, out, results, classes } = setUp();
     classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.ensureKey("sepolia");
     await store.saveRequest("sepolia", { metadata: "{}", fromBlock: 900 });
-    // Flags that ask for something: a session is waited for.
-    expect((await refusalOf(connect(ctx, out, once({ account: "0xa11ce", asks: ["send"] })))).code).toBe("no_session");
-    // Flags that ask for nothing: the account being deployed is enough.
-    await connect(ctx, out, once({ account: "0xa11ce" }));
-    expect(results.at(-1)).toMatchObject({ account: "0xa11ce", session: null });
+    await expect(connect(ctx, out, once({ account: "0xa11ce", asks: ["send"] }))).rejects.toThrow(/Legacy approval/);
+    expect(results).toEqual([]);
   });
 });
 
@@ -215,6 +213,13 @@ describe("the limits a bot proposes", () => {
     expect(limitsIn(results.at(-1)!.link)).toEqual({ spending: [{ token: STRK, amount: (ONE / 2n).toString() }], fees: (2n * ONE).toString(), days: 7 });
   });
 
+  it("accepts a lifetime quota for an arbitrary token address without adding default tokens", async () => {
+    const token = 0x123456n;
+    const { ctx, out, results } = setUp({ decimals: new Map([[token, 6n]]) });
+    await connect(ctx, out, options({ methods: ["0x123:play"], limits: [`3:0x${token.toString(16)}`] }));
+    expect(limitsIn(results.at(-1)!.link)?.spending).toEqual([{ token: "0x123456", amount: "3000000" }]);
+  });
+
   it("are none where no limit flag is given, so the wallet suggests its own", async () => {
     const { ctx, out, results } = setUp();
     await connect(ctx, out, options({ asks: ["send"] }));
@@ -229,8 +234,7 @@ describe("the limits a bot proposes", () => {
       ["no amount", { asks: ["send"], limits: [":STRK"] }],
       ["an amount that isn't one", { asks: ["send"], limits: ["ten:STRK"] }],
       ["a token twice", { asks: ["send"], limits: ["1:STRK", "2:strk"] }],
-      // The wallet's approval budgets STRK, ETH and USDC. It refuses a link with a budget in another token.
-      ["a token the wallet has no budget for", { asks: ["send"], limits: ["1:USDT"] }],
+      ["an unknown token symbol", { asks: ["send"], limits: ["1:UNLISTED"] }],
       ["a length the wallet doesn't offer", { asks: ["send"], limits: ["1:STRK"], for: "1y" }],
       ["a fee budget that isn't an amount", { asks: ["send"], fees: "-1" }],
     ];
@@ -348,7 +352,7 @@ describe("the account, once known", () => {
     classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
     await store.saveAccount("sepolia", ACCOUNT);
     await connect(ctx, out, options({ asks: ["send"] }));
-    registry.found = [await registration(OTHER, 1001)];
+    registry.found = [await registration(OTHER, 1001), await registration(ACCOUNT, 1002, {policyVersion: 1})];
     expect(await sync(ctx)).toEqual([]);
     expect(await store.loadSessions("sepolia")).toEqual([]);
     registry.found = [await registration(OTHER, 1001), await registration(ACCOUNT, 1002)];
@@ -427,10 +431,10 @@ describe("a bot's account is the one its sessions are on, for reading and for sp
     expect(refusal.code).toBe("account_changed");
     expect(refusal.next).toContain("outis sync --account 0xa11ce");
     expect(await store.loadAccount("sepolia")).toBeUndefined();
-    // It still reads and spends on the one account it had.
+    // The account remains readable, but acting needs new consent.
     const { requireAccount, requireSession } = await import("../src/context.ts");
     expect(await requireAccount(ctx)).toBe(OTHER);
-    expect((await requireSession(ctx)).account).toBe(OTHER);
+    await expect(requireSession(ctx)).rejects.toThrow(/fresh approval/);
   });
 
   it("never spends in a session kept on another account than the one it reads", async () => {
@@ -468,7 +472,7 @@ describe("exact approval requests", () => {
     const { ctx, out, results } = setUp();
     await connect(ctx, out, options({ approvals: [action], limits: ["1:STRK"] }));
     const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
-    expect(asked.v).toBe(2);
+    expect(asked.v).toBe(3);
     expect(asked.approvals).toEqual([(await parseApproval(ctx, action)).policy]);
     expect(asked.approvals![0]!.calldata).toEqual(["0x0", "0xabc", "0x2", "0x0"]);
     expect(asked.methods).toEqual([]);
@@ -484,11 +488,42 @@ describe("exact approval requests", () => {
     const { ctx, out, results } = setUp();
     const main = Object.assign(ctx, { chainId: async () => SN_MAIN });
     const text = "DTICKET:0x123:new_game:1:0,0xabc,0";
-    await expect(connect(main, out, options({ asks: ["send"], limits: ["1:DTICKET"] }))).rejects.toMatchObject({ code: "usage" });
     await connect(main, out, options({ approvals: [text], limits: ["1:DTICKET"] }));
     const asked = readAgentRequest(new URL(String(results[0]!.link)).hash)!;
     expect(asked.approvals![0]!.amount).toBe(ONE.toString());
     await expect(parseApproval(setUp().ctx, text)).rejects.toThrow();
     await expect(parseApproval(main, "DTICKET:0x123:approve:1")).rejects.toThrow();
   });
+});
+
+it("waits for the requested Open mode, rejects mixed flags and ignores a restricted registration", async () => {
+  const { ctx, out, classes } = setUp();
+  classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
+  await connect(ctx, out, options({ open: true, limits: ["12:STRK"] }));
+  const pending = await store.loadRequest("sepolia");
+  expect(pending?.request).toMatchObject({ v: 4, open: true, limits: { spending: [{ amount: String(12n * ONE) }] } });
+  expect((await refusalOf(connect(ctx, out, options({ open: true, asks: ["send"] })))).code).toBe("usage");
+  expect((await refusalOf(connect(ctx, out, once({ asks: ["send"] })))).code).toBe("usage");
+  registry.found = [await registration(ACCOUNT, 101, { policyVersion: 2 })];
+  expect((await refusalOf(connect(ctx, out, once()))).code).toBe("no_session");
+  registry.found = [await registration(ACCOUNT, 102, { policyVersion: 2, allowedMethods: [OPEN_ACCESS] })];
+  await connect(ctx, out, once());
+  expect((await store.loadSessions("sepolia"))[0]?.session.allowedMethods).toEqual([OPEN_ACCESS]);
+});
+
+it("ignores an Open registration while waiting for a Restricted session", async () => {
+  const { ctx, out, classes } = setUp();
+  classes.set(ACCOUNT, AGENT_ACCOUNT_CLASS_HASH);
+  await connect(ctx, out, options({ asks: ["send"] }));
+  registry.found = [await registration(ACCOUNT, 105, { allowedMethods: [OPEN_ACCESS] })];
+  expect((await refusalOf(connect(ctx, out, once()))).code).toBe("no_session");
+  expect(await store.loadSessions("sepolia")).toEqual([]);
+});
+
+it("resolves the same extended token aliases for limits and bounded operations", async () => {
+  const { ctx } = setUp();
+  const { parseLimits } = await import("../src/commands/connect.ts");
+  const limits = await parseLimits(ctx, { limits: ["1:wstETH"] });
+  const { policy } = await parseApproval(ctx, "wstETH:0x1234:buy:1");
+  expect(limits?.spending).toEqual([{ token: policy.token, amount: policy.amount }]);
 });

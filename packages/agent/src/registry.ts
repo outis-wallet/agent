@@ -1,5 +1,5 @@
 import { selector, toHex, type Rpc } from "./core/index.ts";
-import { supportedAgentClass } from "./account.ts";
+import { supportsNewSessions } from "./account.ts";
 import { allowedMessagesRoot, allowedMethodsRoot, serializeSession, sessionHash, type AllowedMessage, type AllowedMethod, type FeeLimit, type Session, type SpendingLimit } from "./session.ts";
 
 const REGISTERED = selector("SessionRegistered");
@@ -58,7 +58,7 @@ function decodeRegistration(event: RegistrationEvent, metadata: string, sessionK
     const allowedMessages = list(2, () => ({ domainHash: take(), typeHash: take() }));
     if (offset !== data.length || sessionKey !== sessionKeyGuid) return undefined;
 
-    const session = { expiresAt, allowedMethods, allowedMessages, spendingLimits, feeLimit, metadata, sessionKey, pool };
+    const session: Session = { policyVersion: 2, expiresAt, allowedMethods, allowedMessages, spendingLimits, feeLimit, metadata, sessionKey, pool };
     const encoded = serializeSession(session);
     if (encoded.length !== encodedSession.length || encoded.some((value, i) => value !== encodedSession[i])) return undefined;
     const account = BigInt(event.from_address);
@@ -100,7 +100,7 @@ export async function findRegisteredSessions(
       if (!registration) continue;
       const { account } = registration;
       if (!classes.has(account)) classes.set(account, await rpc.classHashAt(account));
-      if (supportedAgentClass(classes.get(account))) registrations.push(registration);
+      if (supportsNewSessions(classes.get(account))) registrations.push(registration);
     }
     if (page.continuation_token && page.continuation_token === continuationToken) throw new Error("Repeated events continuation token");
     continuationToken = page.continuation_token;

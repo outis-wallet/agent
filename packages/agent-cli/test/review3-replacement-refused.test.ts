@@ -40,6 +40,7 @@ afterEach(async () => {
 it("a replacement refused for its nonce doesn't let the next run pay a second time unwarned", async () => {
   const key = await store.ensureKey("sepolia");
   const session: Session = {
+    policyVersion: 2,
     expiresAt: NOW + 7n * 86400n,
     allowedMethods: [{ contract: STRK.address, selector: selector("transfer") }],
     allowedMessages: [],

@@ -26,7 +26,7 @@ export type RequestedMessage = {
 export const SESSION_DAYS = [1, 7, 30] as const;
 
 /**
- * Standard tokens for ordinary send and swap budgets. A bounded approval may use any token address.
+ * Display aliases. Any ERC-20 address can have a quota.
  */
 export function limitTokens(chainId: bigint): Token[] {
   return [STRK, ETH, chainId === SN_SEPOLIA ? USDC_SEPOLIA : USDC];
@@ -48,8 +48,10 @@ export type RequestedLimits = {
 };
 
 export type AgentRequest = {
-  v: 1 | 2;
-  /** Only v2 carries bounded approvals. Older wallets must refuse the entire request. */
+  v: 1 | 2 | 3 | 4;
+  /** Only a v4 request can ask for Open access. */
+  open?: true;
+  /** v3 requests restricted sessions. v4 requests Open access. Decode v1 and v2 for history without reinterpreting their limits. */
   approvals?: RequestedApproval[];
   chainId: string;
   /** The session key's public key and GUID. */
@@ -115,7 +117,7 @@ function readLimits(value: unknown): RequestedLimits {
   if (!Array.isArray(l.spending) || l.spending.length > MAX_LIMITED_TOKENS) throw new InvalidAgentRequestError("bad spending limits");
   const spending = l.spending.map((limit: unknown) => {
     const { token, amount } = (limit ?? {}) as { token?: unknown; amount?: unknown };
-    if (!isHex(token) || !isAmount(amount)) throw new InvalidAgentRequestError("bad spending limit");
+    if (!isHex(token) || BigInt(token) === 0n || BigInt(token) >= 1n << 251n || !isAmount(amount)) throw new InvalidAgentRequestError("bad spending limit");
     return { token: toHex(BigInt(token)), amount };
   });
   if (new Set(spending.map((limit) => limit.token)).size !== spending.length) throw new InvalidAgentRequestError("a token is limited twice");
@@ -139,13 +141,20 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
     throw new InvalidAgentRequestError("it can't be read");
   }
   const r = raw as Partial<AgentRequest>;
-  if (r.v !== 1 && r.v !== 2) throw new InvalidAgentRequestError("unknown version");
+  if (r.v !== 1 && r.v !== 2 && r.v !== 3 && r.v !== 4) throw new InvalidAgentRequestError("unknown version");
   if (!isHex(r.chainId) || !isHex(r.pubkey) || !isHex(r.guid)) throw new InvalidAgentRequestError("missing key or chain");
   if (signerGuid({ pubkey: BigInt(r.pubkey) }) !== BigInt(r.guid)) throw new InvalidAgentRequestError("the key's GUID doesn't match the key");
   if (typeof r.metadata !== "string" || r.metadata.length > 1000) throw new InvalidAgentRequestError("bad metadata");
   if (typeof r.name !== "string" || r.name.length === 0 || r.name.length > MAX_TEXT) throw new InvalidAgentRequestError("bad name");
   if (!Array.isArray(r.asks) || !r.asks.every((a) => typeof a === "string")) throw new InvalidAgentRequestError("bad actions");
   if (!Array.isArray(r.methods) || !Array.isArray(r.messages)) throw new InvalidAgentRequestError("missing methods or messages");
+  if (r.v === 4) {
+    if (r.open !== true || r.asks.length || r.methods.length || r.approvals !== undefined || r.limits === undefined) {
+      throw new InvalidAgentRequestError("Open access requires explicit limits and cannot be combined with restricted actions");
+    }
+  } else if (r.open !== undefined) {
+    throw new InvalidAgentRequestError("Open access requires a v4 request");
+  }
   for (const m of r.methods) {
     if (!isHex(m.contract) || BigInt(m.contract) === 0n || BigInt(m.contract) >= 1n << 251n || typeof m.entrypoint !== "string" || !ENTRYPOINT.test(m.entrypoint)) throw new InvalidAgentRequestError("bad method");
     if (m.why !== undefined && (typeof m.why !== "string" || m.why.length > MAX_TEXT)) throw new InvalidAgentRequestError("bad reason");
@@ -171,7 +180,7 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
   // Limits are for a session, so a request that only connects the bot proposes none.
   const limits = r.limits === undefined ? undefined : readLimits(r.limits);
   let approvals: RequestedApproval[] | undefined;
-  if (r.v === 2) {
+  if (r.v === 2 || (r.v === 3 && r.approvals !== undefined)) {
     try {
       approvals = checkedApprovals(r.approvals, limits?.spending ?? [], r.methods);
     } catch (error) {
@@ -180,9 +189,10 @@ export function readAgentRequest(fragment: string): AgentRequest | undefined {
   } else if (r.approvals !== undefined) {
     throw new InvalidAgentRequestError("approvals require a v2 request");
   }
-  if (!approvals && limits && r.asks.length === 0 && r.methods.length === 0 && r.messages.length === 0) throw new InvalidAgentRequestError("limits for a request that asks for nothing");
+  if (!r.open && !approvals && limits && r.asks.length === 0 && r.methods.length === 0 && r.messages.length === 0) throw new InvalidAgentRequestError("limits for a request that asks for nothing");
   return {
     v: r.v,
+    ...(r.open && { open: true as const }),
     ...(approvals && { approvals }),
     chainId: r.chainId,
     pubkey: r.pubkey,

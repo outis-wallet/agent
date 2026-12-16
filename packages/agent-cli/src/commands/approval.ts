@@ -1,18 +1,14 @@
-import { approvalTokens, boundedApprovalCall, limitTokens, type RequestedApproval } from "@outis-wallet/agent";
-import { parseAmount, toHex, tokenInfo } from "@outis-wallet/agent/core";
+import { boundedApprovalCall, type RequestedApproval } from "@outis-wallet/agent";
+import { parseAmount, toHex } from "@outis-wallet/agent/core";
+import { resolveToken } from "./read.ts";
 import { parseCalldata } from "../calldata.ts";
 import type { Context } from "../context.ts";
 import { CliError } from "../output.ts";
 
 /** Use the same syntax and token units at request and execution time. */
 export async function parseApproval(ctx: Context, text: string) {
-  const chainId = await ctx.chainId();
   const [symbol = "", spender = "", entrypoint = "", quantity = "", ...args] = text.split(":");
-  const known = [...limitTokens(chainId), ...approvalTokens(chainId)];
-  const token = /^0x[0-9a-fA-F]{1,64}$/.test(symbol)
-    ? await tokenInfo(ctx.rpc, BigInt(symbol))
-    : known.find((t) => t.symbol.toLowerCase() === symbol.toLowerCase());
-  if (!token) throw new CliError("usage", "Unknown approval token; give its contract address");
+  const token = await resolveToken(ctx, symbol);
   try {
     const amount = parseAmount(quantity, token.decimals);
     if (!amount || !/^0x[0-9a-fA-F]{1,64}$/.test(spender)) throw new Error("invalid amount or spender");

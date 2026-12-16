@@ -4,10 +4,11 @@ import { STRK, parseAmount, selector, toHex } from "@outis-wallet/agent/core";
 import {
   type RequestedApproval,
   InvalidAgentRequestError,
+  isOpenAccess,
+  UNSUPPORTED_SESSION_METHODS,
   agentRequestLink,
   findRegisteredSessions,
   fingerprint,
-  limitTokens,
   readAgentRequest,
   revisionOneMessage,
   type AgentRequest,
@@ -47,6 +48,7 @@ export function parseMethod(text: string): RequestedMethod {
   if (APPROVALS.has(entrypoint)) {
     throw new CliError("usage", `No session can call ${entrypoint}: an allowance would let value leave outside the limits`);
   }
+  if (UNSUPPORTED_SESSION_METHODS.has(entrypoint)) throw new CliError("usage", "Unsupported session method");
   return { contract: toHex(BigInt(contract)), entrypoint, selector: toHex(selector(entrypoint)), ...(why.length && { why: why.join(":") }) };
 }
 
@@ -119,24 +121,14 @@ export type LimitOptions = { limits?: string[]; fees?: string; for?: string };
  * the session lasts (7 days unless it says). With none of these flags there are none, and the wallet
  * suggests its own. Either way, the user sees them and can change any.
  */
-export async function parseLimits(ctx: Context, options: LimitOptions, approvals: RequestedApproval[] = []): Promise<RequestedLimits | undefined> {
+export async function parseLimits(ctx: Context, options: LimitOptions): Promise<RequestedLimits | undefined> {
   const named = options.limits ?? [];
   if (named.length === 0 && options.fees === undefined && options.for === undefined) return undefined;
   const spending: RequestedLimits["spending"] = [];
-  // Ordinary spend tokens plus the exact token addresses named by bounded approvals.
-  const chainId = named.length === 0 ? undefined : await ctx.chainId();
-  const budgeted = chainId === undefined ? [] : [
-    ...limitTokens(chainId),
-    ...await Promise.all(approvals.map((approval) => resolveToken(ctx, approval.token))),
-  ];
   for (const text of named) {
     const at = text.lastIndexOf(":");
     if (at <= 0 || at === text.length - 1) throw new CliError("usage", `--limit ${text}: give an amount and a token, as 10:STRK`);
-    const resolved = await resolveToken(ctx, text.slice(at + 1));
-    const token = budgeted.find((each) => each.address === resolved.address);
-    if (!token) {
-      throw new CliError("usage", `--limit ${text}: the wallet has no budget for ${resolved.symbol}`, `A session's spending is limited in ${budgeted.map((each) => each.symbol).join(", ")}`);
-    }
+    const token = await resolveToken(ctx, text.slice(at + 1));
     const amount = parseAmount(text.slice(0, at), token.decimals);
     if (amount === undefined || amount > MAX_U128) throw new CliError("usage", `--limit ${text}: "${text.slice(0, at)}" isn't an amount of ${token.symbol}`);
     if (spending.some((limit) => BigInt(limit.token) === token.address)) throw new CliError("usage", `--limit names ${token.symbol} twice`);
@@ -155,29 +147,33 @@ export async function parseLimits(ctx: Context, options: LimitOptions, approvals
 const ACCOUNT_CHECK = "Ask the user to check that this account is the address their wallet shows for you, before it is used or funded.";
 
 /** Whether a request asks for nothing: it only connects the bot to the account the user set up for it. */
-export function asksNothing(request: Pick<AgentRequest, "asks" | "methods" | "messages" | "approvals">): boolean {
-  return !request.approvals?.length && request.asks.length === 0 && request.methods.length === 0 && request.messages.length === 0;
+export function asksNothing(request: Pick<AgentRequest, "asks" | "methods" | "messages" | "approvals" | "open">): boolean {
+  return !request.open && !request.approvals?.length && request.asks.length === 0 && request.methods.length === 0 && request.messages.length === 0;
 }
 
 export async function connect(
   ctx: Context,
   out: Printer,
-  options: { name: string; asks: string[]; methods: string[]; approvals?: string[]; messages: string[]; wait: boolean; timeoutSeconds: number; account?: string } & LimitOptions,
+  options: { name: string; open?: boolean; asks: string[]; methods: string[]; approvals?: string[]; messages: string[]; wait: boolean; timeoutSeconds: number; account?: string } & LimitOptions,
 ): Promise<void> {
   const name = ctx.network.name;
   const chainId = await ctx.chainId();
   // checked before anything is saved: a refused request leaves the pending one as it was
+  if (options.open && (options.methods.length || options.asks.length || options.approvals?.length)) {
+    throw new CliError("usage", "--open cannot be combined with --ask, --method or --approval. Use --message for scoped signatures.");
+  }
+  const open = options.open ? true as const : undefined;
   const methods = options.methods.map(parseMethod);
   const messages = await Promise.all(options.messages.map((file) => parseMessage(file, chainId)));
   const approvals = options.approvals?.length
     ? (await Promise.all(options.approvals.map((text) => parseApproval(ctx, text)))).map(({ policy }) => policy)
     : undefined;
-  const limits = await parseLimits(ctx, options, approvals);
+  const limits = await parseLimits(ctx, open ? { ...options, fees: options.fees ?? "2" } : options);
   /** What this command's flags ask for. */
-  const asked = { asks: options.asks, methods, messages, approvals, limits };
+  const asked = { open, asks: options.asks, methods, messages, approvals, limits };
   // Limits are for a session: a link that asks for nothing only connects the bot, and the wallet refuses limits on it.
   if (limits && asksNothing(asked)) {
-    throw new CliError("usage", "--limit, --fees and --for are for a session, and this asks for nothing", "Name what the session may do with --ask, --method, --message or --approval");
+    throw new CliError("usage", "--limit, --fees and --for are for a session, and this asks for nothing", "Use --ask, --method, --message, --approval or explicit --open");
   }
   const named = options.account === undefined ? undefined : parseAccount(options.account);
   // The account the user named first stays the bot's. A bot set up before 0.3.0 kept none, and its
@@ -195,7 +191,8 @@ export async function connect(
   const key = await ensureKey(name);
   /** The request this command's flags make, for the metadata given. Its name is the one the metadata was made with, where it says. */
   const requestWith = (metadata: string): AgentRequest => ({
-    v: approvals ? 2 : 1,
+    v: open ? 4 : 3,
+    ...(open && { open }),
     ...(approvals && { approvals }),
     chainId: toHex(chainId),
     pubkey: toHex(key.signer.pubkey),
@@ -212,7 +209,7 @@ export async function connect(
   // A wait that asks for something else than the request already made would print a link for one
   // thing and wait for another. It is refused: the bot asks anew with `connect` first.
   // The limits count too: a wait that names other limits would wait for a session with the ones first asked for.
-  const made = pending?.request && { asks: pending.request.asks, methods: pending.request.methods, messages: pending.request.messages, approvals: pending.request.approvals, limits: pending.request.limits };
+  const made = pending?.request && { open: pending.request.open, asks: pending.request.asks, methods: pending.request.methods, messages: pending.request.messages, approvals: pending.request.approvals, limits: pending.request.limits };
   if (made && !asksNothing(asked) && JSON.stringify(asked) !== JSON.stringify(made)) {
     throw new CliError("usage", "`--wait` waits for the request already made, which asks for something else", "Run `outis connect` with what you need, without --wait, then `outis connect --wait`");
   }
@@ -225,7 +222,7 @@ export async function connect(
     try {
       readAgentRequest(new URL(link).hash);
     } catch (error) {
-      if (error instanceof InvalidAgentRequestError) throw new CliError("usage", error.message, "Check what you gave for --name, --method, --message, --approval, --limit, --fees and --for, then run `outis connect` again");
+      if (error instanceof InvalidAgentRequestError) throw new CliError("usage", error.message, "Check what you gave for --name, --method, --message, --approval, --limit, --fees and --for or --days, then run `outis connect` again");
       throw error;
     }
     return link;
@@ -240,9 +237,8 @@ export async function connect(
     pending = { metadata, fromBlock: await ctx.rpc.blockNumber(), request };
     await saveRequest(name, pending);
   }
-  // The request as it was made. A file from before 0.3.0 kept only its metadata, so its link is built
-  // again from this command's flags.
-  const request = pending.request ?? requestWith(pending.metadata);
+  if (pending.request?.v !== 3 && pending.request?.v !== 4) throw new CliError("usage", "Legacy approval link. Run outis connect again without --wait.");
+  const request = pending.request;
   const link = linkFor(request);
   // A short link that opens the same link, where the service gives one. The full link is printed too.
   const short = await shortLinkFor(ctx.network, link);
@@ -279,7 +275,7 @@ export async function connect(
       const newest = found[found.length - 1]!;
       out.result(
         // The caution is in the JSON too: a bot reads that, not the lines (the pentest of 2026-12-08, CLI F4).
-        { link, fingerprint: fingerprint(key.guid), account: toHex(newest.account), session: toHex(newest.hash), expiresAt: Number(newest.session.expiresAt), check: ACCOUNT_CHECK },
+        { link, fingerprint: fingerprint(key.guid), account: toHex(newest.account), session: toHex(newest.hash), access: isOpenAccess(newest.session.allowedMethods) ? "open" : "restricted", expiresAt: Number(newest.session.expiresAt), check: ACCOUNT_CHECK },
         [`Approved: session ${toHex(newest.hash)} on ${toHex(newest.account)}`, ACCOUNT_CHECK],
       );
       return;
@@ -326,7 +322,7 @@ export async function sync(ctx: Context, accountArg?: string, { keep = true }: {
   }
   const pending = await loadRequest(name);
   const key = await ensureKey(name);
-  if (!pending) return [];
+  if (!pending || (pending.request?.v !== 3 && pending.request?.v !== 4)) return [];
   const found = await findRegisteredSessions(ctx.rpc, {
     sessionKeyGuid: key.guid,
     metadata: pending.metadata,
@@ -336,7 +332,9 @@ export async function sync(ctx: Context, accountArg?: string, { keep = true }: {
   // An agent has one account. Anyone can register a session for this key on an account of their own,
   // and a registration found on another account than the one already in use is never taken on its
   // word: the user says which address their wallet shows.
-  const chosen = account === undefined ? found : found.filter((f) => f.account === account);
+  const open = pending.request.v === 4 && pending.request.open === true;
+  const chosen = found.filter((f) => (account === undefined || f.account === account) &&
+    f.session.policyVersion === 2 && isOpenAccess(f.session.allowedMethods) === open);
   if (chosen.length === 0) return [];
   const known = await loadSessions(name);
   const accounts = [...new Set([...known.map((k) => k.account), ...chosen.map((f) => f.account)])];

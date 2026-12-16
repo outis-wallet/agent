@@ -4,7 +4,7 @@ import { ProvingServiceProofProvider, createPrivateTransfers } from "@starkware-
 import { PrivacyPoolABI } from "@starkware-libs/starknet-privacy-sdk/abi";
 import { ContractDiscoveryProvider } from "@starkware-libs/starknet-privacy-sdk/discovery";
 import { Contract, RpcProvider } from "starknet";
-import { type Context, ownSessions } from "../context.ts";
+import { type Context, ownSessions, checkRegistration } from "../context.ts";
 import { nodeHeaders } from "../nodeOrigin.ts";
 import { CliError, type Printer } from "../output.ts";
 import { PoolCheckError, checkAnswer, checkSigned, type Asked, type Signed } from "../poolCheck.ts";
@@ -20,7 +20,7 @@ import { resolveToken, tokensOf } from "./read.ts";
 // Inside the pool a session has no limit of its own: it can send or withdraw the whole private
 // balance. What can enter the pool from the account's public balance is the allowance the user gave
 // the pool. Because the account sends its own actions, what the pool takes in that transaction (a
-// deposit, and the pool's fee) also counts against the session's spending limits, as any spend does.
+// deposit and the pool fee) counts against balance limits only in legacy sessions.
 //
 // The viewing key is the user's to hand over (`private setup`), and the account is the user's to
 // register in the pool. This never registers it: whoever registers an account chooses its viewing key
@@ -67,10 +67,13 @@ async function poolSession(ctx: Context): Promise<StoredSession> {
   const sessions = await ownSessions(ctx);
   if (sessions.length === 0) throw new CliError("no_session", "No session yet", "Run `outis connect` and have the user approve it");
   const now = await ctx.now();
-  const live = sessions.filter((s) => s.session.expiresAt >= now);
+  const current = sessions.filter(s => s.session.policyVersion === 2);
+  if (!current.length) throw new CliError("session_expired", "Legacy session. Request fresh approval for private actions.");
+  const live = current.filter(s => s.session.expiresAt >= now);
   if (live.length === 0) throw new CliError("session_expired", "Every session has expired", "Run `outis connect` for a new one");
   const withPool = newestFirst(live).find((s) => s.session.pool !== 0n);
   if (!withPool) throw new CliError("no_pool", "No session here can act in a privacy pool", "Ask the user for a session that can");
+  await checkRegistration(ctx, withPool);
   return withPool;
 }
 

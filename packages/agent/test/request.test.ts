@@ -92,7 +92,7 @@ describe("agent request", () => {
 
   it("refuses what it can't read", () => {
     expect(() => readAgentRequest("#agent=not-base64-json")).toThrow();
-    expect(() => readAgentRequest(fragmentOf({ ...request(), v: 3 }))).toThrow(/version/);
+    expect(() => readAgentRequest(fragmentOf({ ...request(), v: 5 }))).toThrow(/version/);
   });
 
   // starknet.js doesn't escape the separators in a type's names, so a field named for the rest of a
@@ -227,4 +227,13 @@ describe("transaction-scoped approvals", () => {
       { calldata: [toHex(1n << 252n)] }, { calldata: Array(129).fill("0x1") },
     ]) expect(() => readAgentRequest(fragmentOf({ ...valid, approvals: [{ ...approval, ...patch }] }))).toThrow();
   });
+});
+
+it("requires an explicit Open request without restricted actions, preserving scoped messages", () => {
+  const open = { ...request(), v: 4, open: true, asks: [], methods: [], limits: { spending: [], fees: "1", days: 7 } };
+  expect(readAgentRequest(fragmentOf(open))).toEqual(open);
+  for (const change of [{v: 3}, {open: false}, {open: undefined}, {limits: undefined},
+    {asks: ["send"]}, {methods: request().methods}, {approvals: []}]) {
+    expect(() => readAgentRequest(fragmentOf({...open, ...change}))).toThrow();
+  }
 });

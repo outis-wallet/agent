@@ -1,10 +1,11 @@
-import { supportedAgentClass } from "@outis-wallet/agent";
+import { sessionHash, supportedAgentClass, supportsNewSessions } from "@outis-wallet/agent";
 import { Rpc, selector, toHex } from "@outis-wallet/agent/core";
 import { network, type Network } from "./config.ts";
 import { CliError } from "./output.ts";
 import { agentAccount, newestFirst, loadSessions, type StoredSession } from "./store.ts";
 
 export type Context = {
+  sessionHash?: bigint;
   network: Network;
   rpc: Rpc;
   chainId(): Promise<bigint>;
@@ -39,7 +40,7 @@ export async function checkAgentClass(ctx: Context, account: bigint, waiting = f
   const deployed = await ctx.rpc.classHashAt(account);
   if (waiting && deployed === undefined) return false;
   if (!supportedAgentClass(deployed)) {
-    throw new CliError("not_connected", "This account needs the bounded-approval build of Outis 0.6.0.", "Add a new AI agent in Outis and connect to its address");
+    throw new CliError("not_connected", "This account needs a supported Outis agent class.", "Add a new AI agent in Outis and connect to its address");
   }
   return true;
 }
@@ -67,7 +68,14 @@ export async function requireAccount(ctx: Context): Promise<bigint> {
  */
 export async function ownSessions(ctx: Context): Promise<StoredSession[]> {
   const account = await requireAccount(ctx);
-  return (await loadSessions(ctx.network.name)).filter((s) => s.account === account);
+  const sessions = (await loadSessions(ctx.network.name)).filter((s) => s.account === account);
+  if (ctx.sessionHash === undefined) return sessions;
+  const pinned = sessions.find((s) => s.hash === ctx.sessionHash);
+  if (!pinned) throw new CliError("no_session", `No session ${toHex(ctx.sessionHash)} on this account`, "Run `outis status --json`");
+  if (sessionHash(pinned.session, await ctx.chainId(), account) !== ctx.sessionHash) {
+    throw new CliError("no_session", "The stored session does not match the requested hash");
+  }
+  return [pinned];
 }
 
 /** The newest session by default, or the exact session named for a budget lookup. */
@@ -87,6 +95,10 @@ export async function requireSession(ctx: Context, hash?: bigint): Promise<Store
 
 /** Registration is tied to the current owner generation. Revocation is tracked separately. */
 export async function checkRegistration(ctx: Context, stored: StoredSession): Promise<void> {
+  if (stored.session.policyVersion !== 2) throw new CliError("session_expired", "Legacy session. Upgrade the account in Outis and request fresh approval.");
+  if (!supportsNewSessions(await ctx.rpc.classHashAt(stored.account))) {
+    throw new CliError("not_connected", "Approval & Send Limits require the Outis 0.6.1 agent class.");
+  }
   const [registered, revoked] = await Promise.all(["is_session_registered", "is_session_revoked"].map(
     (name) => ctx.rpc.call(stored.account, selector(name), [stored.hash]),
   ));
@@ -99,15 +111,24 @@ export async function checkRegistration(ctx: Context, stored: StoredSession): Pr
  * The callback must be read-only. Submission and signing happen once, after selection. */
 export async function selectSession<T>(ctx: Context, preflight: (s: StoredSession) => Promise<T>): Promise<T> {
   const candidates = newestFirst(await ownSessions(ctx));
-  if (!candidates.length) throw new CliError("no_session", "No permissions yet", "Run `outis connect` with --ask, --method, --message or --approval");
+  if (!candidates.length) throw new CliError("no_session", "No permissions yet", "Run `outis connect` with --ask, --method, --message, --approval or explicit --open");
   const now = await ctx.now();
   let failure: CliError | undefined;
   for (const candidate of candidates) {
-    if (candidate.session.expiresAt < now) continue;
+    if (candidate.session.policyVersion !== 2) {
+      const error = new CliError("session_expired", "Legacy session. Upgrade the account in Outis and request fresh approval.");
+      if (ctx.sessionHash !== undefined) throw error;
+      failure ??= error;
+      continue;
+    }
+    if (candidate.session.expiresAt < now) {
+      if (ctx.sessionHash !== undefined) throw new CliError("session_expired", `Session ${toHex(candidate.hash)} has expired`);
+      continue;
+    }
     try {
       return await preflight(candidate);
     } catch (e) {
-      if (!(e instanceof CliError) || !["method_not_allowed", "session_expired", "over_budget"].includes(e.code)) throw e;
+      if (ctx.sessionHash !== undefined || !(e instanceof CliError) || !["method_not_allowed", "session_expired", "over_budget"].includes(e.code)) throw e;
       // Each preflight checks the method or message first. Keep the most relevant matching failure.
       const priority = ["method_not_allowed", "session_expired", "over_budget"];
       if (!failure || priority.indexOf(e.code) > priority.indexOf(failure.code)) failure = e;
